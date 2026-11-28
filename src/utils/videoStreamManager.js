@@ -1,9 +1,99 @@
 import * as THREE from 'three';
 
-const AUTO_BG_W = 320;
-const AUTO_BG_H = 180;
+const AUTO_BG_W = 640;
+const AUTO_BG_H = 360;
 const AUTO_BG_SAMPLES = 9;
 const AUTO_BG_INTERVAL_MS = 400;
+const ADAPTIVE_BG_INTERVAL_MS = 1800;
+const ADAPTIVE_BG_MAX_W = 1280;
+const ADAPTIVE_BG_MAX_H = 720;
+const CLOCK_PLL_INTERVAL_MS = 250;
+
+/**
+ * 纯算法：双级锁相环（PLL）多路视频时钟对齐控制器
+ * - 相位误差 > 0.35s（如刚恢复播放或严重失步）：执行一次性硬 seek 跳转追齐
+ * - 相位误差在 0.020s ~ 0.35s（1~10 帧微漂移）：微调 playbackRate (0.92~1.08) 无感平滑追齐，避免 GOP 硬跳卡顿
+ * - 相位误差 <= 0.020s（亚帧级锁定）：恢复标准 1.0 倍速
+ */
+export function computeClockSyncAction(currentTime, masterTime, duration) {
+  if (!(duration > 1) || !Number.isFinite(currentTime) || !Number.isFinite(masterTime)) {
+    return { mode: 'locked', targetTime: null, playbackRate: 1.0, errorSec: 0 };
+  }
+  const target = ((masterTime % duration) + duration) % duration;
+  let err = target - currentTime;
+  if (err > duration * 0.5) err -= duration;
+  if (err < -duration * 0.5) err += duration;
+
+  if (Math.abs(err) > 0.35) {
+    return { mode: 'seek', targetTime: target, playbackRate: 1.0, errorSec: err };
+  }
+  if (Math.abs(err) > 0.02) {
+    const rate = Math.min(1.08, Math.max(0.92, 1.0 + err * 0.4));
+    return { mode: 'rate', targetTime: null, playbackRate: rate, errorSec: err };
+  }
+  return { mode: 'locked', targetTime: null, playbackRate: 1.0, errorSec: err };
+}
+
+/**
+ * 纯算法：在线双速率静止掩膜门控背景更新（Selective Dual-Rate Running Average）
+ * - 运动前景掠过时（相邻采样帧差 > motionThresh）立即清零静止计数，保护底图不被行人污染
+ * - 局部光影渐变（云影/自动曝光微漂移，bgDiff <= driftThresh 且连续静止 >= 2 次）以慢速 alpha 融合
+ * - 新放置并长期静止的物体（如叉车放下的托盘，连续静止 >= settleTicks）以中速 alpha 沉降入背景层
+ * @returns {number} 本次更新的像素数
+ */
+export function updateAdaptiveBackgroundRgba(bgRgba, currRgba, prevRgba, stationaryCounts, opts = {}) {
+  const {
+    motionThresh = 8,
+    driftThresh = 26,
+    driftTicks = 2,
+    settleTicks = 8,
+    driftAlpha = 0.08,
+    settleAlpha = 0.2
+  } = opts;
+
+  let updated = 0;
+  const nPixels = stationaryCounts.length;
+  for (let i = 0, p = 0; i < nPixels; i++, p += 4) {
+    const cr = currRgba[p];
+    const cg = currRgba[p + 1];
+    const cb = currRgba[p + 2];
+    const frameDiff = Math.max(
+      Math.abs(cr - prevRgba[p]),
+      Math.abs(cg - prevRgba[p + 1]),
+      Math.abs(cb - prevRgba[p + 2])
+    );
+    prevRgba[p] = cr;
+    prevRgba[p + 1] = cg;
+    prevRgba[p + 2] = cb;
+    prevRgba[p + 3] = 255;
+
+    if (frameDiff > motionThresh) {
+      stationaryCounts[i] = 0;
+      continue;
+    }
+
+    const count = Math.min(255, stationaryCounts[i] + 1);
+    stationaryCounts[i] = count;
+
+    const br = bgRgba[p];
+    const bg = bgRgba[p + 1];
+    const bb = bgRgba[p + 2];
+    const bgDiff = Math.max(Math.abs(cr - br), Math.abs(cg - bg), Math.abs(cb - bb));
+    if (bgDiff < 2) continue;
+
+    let alpha = 0;
+    if (bgDiff <= driftThresh && count >= driftTicks) alpha = driftAlpha;
+    else if (count >= settleTicks) alpha = settleAlpha;
+
+    if (alpha > 0) {
+      bgRgba[p] = Math.round(br + (cr - br) * alpha);
+      bgRgba[p + 1] = Math.round(bg + (cg - bg) * alpha);
+      bgRgba[p + 2] = Math.round(bb + (cb - bb) * alpha);
+      updated++;
+    }
+  }
+  return updated;
+}
 
 /**
  * 多路视频流生命周期管理器：
@@ -19,6 +109,7 @@ export class VideoStreamManager {
     this.onStatus = onStatus;
     this.entries = new Map();
     this.foregroundMode = 'billboard'; // 'billboard' | 'freeview' | 'avatar3d' | 'raw' | 'clean_bg'
+    this.adaptiveBackgroundEnabled = true;
     this._visibilitySuspended = false;
 
     this._onVisibilityChange = () => {
@@ -93,7 +184,92 @@ export class VideoStreamManager {
     tex.needsUpdate = true;
     entry.bgSourceEl = sourceEl;
     entry.bgTexture = tex;
+    entry.adaptiveBg = null;
     this._emitTexture(entry);
+  }
+
+  _ensureAdaptiveBgState(entry) {
+    if (entry.adaptiveBg) return entry.adaptiveBg;
+    if (!entry.bgSourceEl || typeof document === 'undefined') return null;
+
+    const srcW = entry.bgSourceEl.naturalWidth || entry.bgSourceEl.width || AUTO_BG_W;
+    const srcH = entry.bgSourceEl.naturalHeight || entry.bgSourceEl.height || AUTO_BG_H;
+    const scale = Math.min(1, ADAPTIVE_BG_MAX_W / Math.max(srcW, 1), ADAPTIVE_BG_MAX_H / Math.max(srcH, 1));
+    const w = Math.max(64, Math.round(srcW * scale));
+    const h = Math.max(36, Math.round(srcH * scale));
+
+    let bgCanvas;
+    let bgCtx;
+    if (entry.bgSourceEl instanceof HTMLCanvasElement && entry.bgSourceEl.width === w && entry.bgSourceEl.height === h) {
+      bgCanvas = entry.bgSourceEl;
+      bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true });
+    } else {
+      bgCanvas = document.createElement('canvas');
+      bgCanvas.width = w;
+      bgCanvas.height = h;
+      bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true });
+      if (!bgCtx || typeof bgCtx.drawImage !== 'function' || typeof bgCtx.getImageData !== 'function') return null;
+      bgCtx.drawImage(entry.bgSourceEl, 0, 0, w, h);
+      bgCanvas._bgRevision = 1;
+      this._setBackgroundSource(entry, bgCanvas);
+    }
+
+    if (!bgCtx || typeof bgCtx.getImageData !== 'function') return null;
+    const bgImageData = bgCtx.getImageData(0, 0, w, h);
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = w;
+    sampleCanvas.height = h;
+    const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+    if (!sampleCtx || typeof sampleCtx.drawImage !== 'function') return null;
+
+    entry.adaptiveBg = {
+      w,
+      h,
+      bgCanvas,
+      bgCtx,
+      bgImageData,
+      sampleCtx,
+      prevRgba: new Uint8ClampedArray(bgImageData.data),
+      stationaryCounts: new Uint8Array(w * h),
+      lastAdaptMs: -Infinity
+    };
+    return entry.adaptiveBg;
+  }
+
+  _tickAdaptiveBackground(entry, nowMs) {
+    if (
+      !this.adaptiveBackgroundEnabled ||
+      entry.hasExplicitBg ||
+      this.foregroundMode === 'raw' ||
+      this.foregroundMode === 'clean_bg' ||
+      !entry.bgTexture ||
+      !entry.video ||
+      entry.suspended ||
+      entry.video.paused ||
+      entry.video.readyState < 2
+    ) {
+      return;
+    }
+
+    const state = this._ensureAdaptiveBgState(entry);
+    if (!state) return;
+    if (nowMs - state.lastAdaptMs < ADAPTIVE_BG_INTERVAL_MS) return;
+    state.lastAdaptMs = nowMs;
+
+    state.sampleCtx.drawImage(entry.video, 0, 0, state.w, state.h);
+    const currRgba = state.sampleCtx.getImageData(0, 0, state.w, state.h).data;
+    const changed = updateAdaptiveBackgroundRgba(
+      state.bgImageData.data,
+      currRgba,
+      state.prevRgba,
+      state.stationaryCounts
+    );
+
+    if (changed > state.w * state.h * 0.002) {
+      state.bgCtx.putImageData(state.bgImageData, 0, 0);
+      state.bgCanvas._bgRevision = (state.bgCanvas._bgRevision || 0) + 1;
+      entry.bgTexture.needsUpdate = true;
+    }
   }
 
   _loadBackgroundUrl(entry, bgUrl) {
@@ -225,6 +401,7 @@ export class VideoStreamManager {
       reconnectTimer: null,
       retryCount: 0,
       disposed: false,
+      hasExplicitBg: !!bgUrl,
       autoBg: bgUrl ? null : this._createAutoBgState(),
       suspended: false,
       lastActiveMs: typeof performance !== 'undefined' ? performance.now() : 0
@@ -262,6 +439,17 @@ export class VideoStreamManager {
     video.playsInline = true;
     video.autoplay = true;
     video.crossOrigin = 'anonymous';
+    video._mediaTime = null;
+    video._mediaPerfMs = 0;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const onFrame = (now, metadata) => {
+        if (video._disposed) return;
+        video._mediaTime = metadata.mediaTime;
+        video._mediaPerfMs = now;
+        video.requestVideoFrameCallback(onFrame);
+      };
+      video.requestVideoFrameCallback(onFrame);
+    }
     return video;
   }
 
@@ -355,10 +543,22 @@ export class VideoStreamManager {
     }, delayMs);
   }
 
+  _readVideoClock(video, nowMs = typeof performance !== 'undefined' ? performance.now() : 0) {
+    if (video._mediaTime !== null && video._mediaTime !== undefined && nowMs - video._mediaPerfMs < 120) {
+      const rate = video.playbackRate || 1;
+      const extrapolated = video._mediaTime + Math.max(0, (nowMs - video._mediaPerfMs) / 1000) * rate;
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        return extrapolated % video.duration;
+      }
+      return extrapolated;
+    }
+    return video.currentTime;
+  }
+
   /**
    * 获取当前首个正在播放的 MP4 主时钟，用于多路同步回放对齐与外部 3D 轨迹同步
    */
-  getMasterMp4Time() {
+  getMasterMp4Time(nowMs = typeof performance !== 'undefined' ? performance.now() : 0) {
     for (const entry of this.entries.values()) {
       if (
         entry.type === 'mp4' &&
@@ -369,14 +569,14 @@ export class VideoStreamManager {
         Number.isFinite(entry.video.duration) &&
         entry.video.duration > 1
       ) {
-        return entry.video.currentTime;
+        return this._readVideoClock(entry.video, nowMs);
       }
     }
     return null;
   }
 
-  _getMasterMp4Time() {
-    return this.getMasterMp4Time();
+  _getMasterMp4Time(nowMs) {
+    return this.getMasterMp4Time(nowMs);
   }
 
   /**
@@ -409,15 +609,34 @@ export class VideoStreamManager {
   }
 
   /**
-   * 每帧驱动：刷新测试画布动画（纯静态背景模式下冻结）+ 自动背景建模采样 + 多路 MP4 时钟对齐
+   * 每帧驱动：刷新测试画布动画 + 自动背景建模与在线自适应更新 + 多路 MP4 锁相环（PLL）平滑时钟同步
    */
   update(elapsed, nowMs = performance.now()) {
-    if (nowMs - (this._lastClockSyncMs || 0) >= 1500) {
+    if (nowMs - (this._lastClockSyncMs || 0) >= CLOCK_PLL_INTERVAL_MS) {
       this._lastClockSyncMs = nowMs;
-      const masterTime = this._getMasterMp4Time();
+      let masterEntry = null;
+      let masterTime = null;
+      for (const entry of this.entries.values()) {
+        if (
+          entry.type === 'mp4' &&
+          entry.video &&
+          !entry.suspended &&
+          !entry.video.paused &&
+          entry.video.readyState >= 2 &&
+          Number.isFinite(entry.video.duration) &&
+          entry.video.duration > 1
+        ) {
+          masterEntry = entry;
+          masterTime = this._readVideoClock(entry.video, nowMs);
+          if (entry.video.playbackRate !== 1.0) entry.video.playbackRate = 1.0;
+          break;
+        }
+      }
+
       if (masterTime !== null) {
         for (const entry of this.entries.values()) {
           if (
+            entry === masterEntry ||
             entry.type !== 'mp4' ||
             !entry.video ||
             entry.suspended ||
@@ -428,11 +647,15 @@ export class VideoStreamManager {
           ) {
             continue;
           }
-          const target = masterTime % entry.video.duration;
-          const diff = Math.abs(entry.video.currentTime - target);
-          const wrapDiff = Math.min(diff, entry.video.duration - diff);
-          if (wrapDiff > 0.35) {
-            entry.video.currentTime = target;
+          const slaveTime = this._readVideoClock(entry.video, nowMs);
+          const action = computeClockSyncAction(slaveTime, masterTime, entry.video.duration);
+          if (action.mode === 'seek') {
+            entry.video.currentTime = action.targetTime;
+            entry.video._mediaTime = action.targetTime;
+            entry.video._mediaPerfMs = nowMs;
+            if (entry.video.playbackRate !== 1.0) entry.video.playbackRate = 1.0;
+          } else if (Math.abs((entry.video.playbackRate || 1.0) - action.playbackRate) > 0.004) {
+            entry.video.playbackRate = action.playbackRate;
           }
         }
       }
@@ -441,8 +664,10 @@ export class VideoStreamManager {
     for (const entry of this.entries.values()) {
       if (entry.canvasAsset) {
         if (this.foregroundMode !== 'clean_bg') entry.canvasAsset.update(elapsed);
-      } else if (entry.autoBg) {
+      } else if (entry.autoBg && !entry.autoBg.done) {
         this._tickAutoBackground(entry, nowMs);
+      } else {
+        this._tickAdaptiveBackground(entry, nowMs);
       }
     }
   }
@@ -455,6 +680,48 @@ export class VideoStreamManager {
     const entry = this.entries.get(camId);
     if (!entry) return null;
     return entry.video || entry.canvasEl || null;
+  }
+
+  getVideoElement(camId) {
+    return this.entries.get(camId)?.video || null;
+  }
+
+  /**
+   * 为指定相机手动绑定本地静态背景底图文件（PNG/JPG），覆盖自动时域建模
+   */
+  bindLocalBackgroundFile(camId, file) {
+    const entry = this.entries.get(camId);
+    if (!entry || !file || typeof Image === 'undefined') return null;
+    if (entry.bgObjectUrl) {
+      URL.revokeObjectURL(entry.bgObjectUrl);
+      entry.bgObjectUrl = null;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    entry.bgObjectUrl = objectUrl;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (entry.disposed || this.entries.get(camId) !== entry) return;
+      entry.hasExplicitBg = true;
+      entry.autoBg = null;
+      this._setBackgroundSource(entry, img);
+      this.onStatus?.(`[${camId}] 已手动更换静态背景底图: ${file.name}`);
+    };
+    img.src = objectUrl;
+    return entry;
+  }
+
+  /**
+   * 清除显式底图锁定并立刻重新采集 9 帧时域中值建模（应对无人基准时段错位）
+   */
+  resetAutoBackground(camId) {
+    const entry = this.entries.get(camId);
+    if (!entry) return false;
+    entry.hasExplicitBg = false;
+    entry.adaptiveBg = null;
+    entry.autoBg = this._createAutoBgState();
+    this.onStatus?.(`[${camId}] 正在重新采样 9 帧时域中值干净底图...`);
+    return true;
   }
 
   releaseCamera(camId) {
@@ -470,12 +737,14 @@ export class VideoStreamManager {
       entry.pc = null;
     }
     if (entry.video) {
+      entry.video._disposed = true;
       entry.video.pause();
       entry.video.srcObject = null;
       entry.video.removeAttribute('src');
       entry.video.load();
     }
     if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+    if (entry.bgObjectUrl) URL.revokeObjectURL(entry.bgObjectUrl);
     if (entry.videoTexture) entry.videoTexture.dispose();
     if (entry.bgTexture) entry.bgTexture.dispose();
     this.entries.delete(camId);

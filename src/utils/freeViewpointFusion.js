@@ -19,7 +19,9 @@ const TILE_H = 540;
 // 主相机切换：候选分数需领先当前主相机超过该边际，且距上次切换满足保持时长；切换后以 CAM_FADE_MS 交叉淡化
 const CAM_SWITCH_MARGIN = 0.08;
 const CAM_SWITCH_HOLD_MS = 400;
-const CAM_FADE_MS = 300;
+const CAM_FADE_MS = 180;
+// 竖直承载面片中心柱面微拱深度（米），贴合人体躯干三维曲率以减小切换视差
+const CARD_BOW_DEPTH = 0.065;
 // 非主相机的补全权重：只在主相机（及淡出中的前一路相机）弃权的像素上起作用
 const FILL_WEIGHT = 1e-3;
 // 目标躯干沿高度的采样比例，用于判定某路相机能否看到完整的人
@@ -151,8 +153,10 @@ export class FreeViewpointFusion {
     };
     this._rtRaw = new THREE.WebGLRenderTarget(atlasW, atlasH, rtOptions);
     this._rtAtlas = new THREE.WebGLRenderTarget(atlasW, atlasH, rtOptions);
+    this._rtAtlasPrev = new THREE.WebGLRenderTarget(atlasW, atlasH, rtOptions);
     this._rtRaw.scissorTest = true;
     this._rtAtlas.scissorTest = true;
+    this._rtAtlasPrev.scissorTest = true;
 
     this._emptyTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
     this._emptyTex.needsUpdate = true;
@@ -179,9 +183,11 @@ export class FreeViewpointFusion {
       fragmentShader: MATTE_REFINE_FRAG,
       uniforms: {
         uRaw: { value: this._rtRaw.texture },
+        uPrevAtlas: { value: this._emptyTex },
         uTileRect: { value: new THREE.Vector4(0, 0, 1 / ATLAS_COLS, 1 / ATLAS_ROWS) },
         uTexel: { value: new THREE.Vector2(1 / atlasW, 1 / atlasH) },
-        uDilatePx: { value: 5.0 }
+        uDilatePx: { value: 5.0 },
+        uTemporalBlend: { value: 0.0 }
       },
       depthTest: false,
       depthWrite: false
@@ -205,6 +211,7 @@ export class FreeViewpointFusion {
       uColorGain: sharedUniforms.uColorGain,
       uLiveTex: { value: Array.from({ length: MAX_CAMS }, () => this._emptyTex) },
       uLiveOn: { value: Array.from({ length: MAX_CAMS }, () => 0.0) },
+      uLiveGain: { value: Array.from({ length: MAX_CAMS }, () => 1.0) },
       uMatteAtlas: { value: this._rtAtlas.texture },
       uAtlasGrid: { value: new THREE.Vector2(ATLAS_COLS, ATLAS_ROWS) },
       uAtlasPad: { value: new THREE.Vector2(0.5 / TILE_W, 0.5 / TILE_H) },
@@ -213,7 +220,8 @@ export class FreeViewpointFusion {
       uTargetCount: { value: 0 }
     };
 
-    this._cardGeo = new THREE.PlaneGeometry(1, 1);
+    // 水平 8 段细分以支撑平滑的竖直柱面微拱曲率
+    this._cardGeo = new THREE.PlaneGeometry(1, 1, 8, 1);
     this._cardGeo.translate(0, 0.5, 0); // 底边中心为原点（脚底落地）
     this._flatGeo = new THREE.PlaneGeometry(1, 1);
     this._flatGeo.rotateX(-Math.PI / 2); // 水平面片，中心为原点
@@ -223,8 +231,10 @@ export class FreeViewpointFusion {
     this._cardPool = [];
     this._shadowPool = [];
     this._slotPairs = new Array(MAX_CAMS).fill(null);
+    this._prevSlotCamIds = new Array(MAX_CAMS).fill(null);
     this._camStates = new Map(); // 目标 id -> { camId, prevCamId, switchMs }
     this._yawStates = new Map(); // 目标 id -> { yaw, ms }：平滑后的面片朝向
+    this._firstSeenStates = new Map(); // 目标 id -> firstSeenMs：160ms 平滑淡入
     this._tmpView = new THREE.Vector3();
     this._tmpPoint = new THREE.Vector3();
   }
@@ -237,8 +247,10 @@ export class FreeViewpointFusion {
   clear() {
     this._cardPool.forEach((m) => (m.visible = false));
     this._shadowPool.forEach((m) => (m.visible = false));
+    this._prevSlotCamIds.fill(null);
     this._camStates.clear();
     this._yawStates.clear();
+    this._firstSeenStates.clear();
   }
 
   get matteUniforms() {
@@ -248,6 +260,7 @@ export class FreeViewpointFusion {
       uDepthMap: u.uDepthMap,
       uProjViewMatrix: u.uProjViewMatrix,
       uProjProjectionMatrix: u.uProjProjectionMatrix,
+      uProjCamPos: u.uProjCamPos,
       uIntrinsics: u.uIntrinsics,
       uDistortion: u.uDistortion,
       uLiveOn: u.uLiveOn,
@@ -269,13 +282,15 @@ export class FreeViewpointFusion {
           uCardWidth: { value: 1.0 },
           uCardHeight: { value: 2.0 },
           uCardNormal: { value: new THREE.Vector2(0, 1) },
+          uCardBow: { value: 0.0 },
           uFlat: { value: 0.0 },
+          uFadeOpacity: { value: 1.0 },
           uSupportRadius: { value: SUPPORT_RADIUS_VISUAL }
         },
         side: THREE.DoubleSide,
         transparent: true,
         depthTest: true,
-        depthWrite: true
+        depthWrite: false
       });
       const mesh = new THREE.Mesh(this._cardGeo, mat);
       mesh.renderOrder = 2;
@@ -325,6 +340,7 @@ export class FreeViewpointFusion {
     let liveCount = 0;
     const liveTex = this._cardUniforms.uLiveTex.value;
     const liveOn = this._cardUniforms.uLiveOn.value;
+    const liveGain = this._cardUniforms.uLiveGain.value;
     for (let i = 0; i < MAX_CAMS; i++) {
       const item = slotCams[i];
       const pair = item ? streamMgr.getLiveForegroundPair(item.id) : null;
@@ -332,6 +348,7 @@ export class FreeViewpointFusion {
       this._slotPairs[i] = ok ? pair : null;
       liveTex[i] = ok ? pair.videoTexture : this._emptyTex;
       liveOn[i] = ok ? 1.0 : 0.0;
+      liveGain[i] = ok && matteSource ? matteSource.getExposureGain(item.id) : 1.0;
       if (ok) liveCount++;
     }
     if (liveCount > 0) this._renderMatteAtlas(renderer, slotCams, matteSource);
@@ -483,7 +500,9 @@ export class FreeViewpointFusion {
       const camDirs = [{ pos: slotCams[primary.slot].camera.position, weight: blend }];
       if (previous) camDirs.push({ pos: slotCams[previous.slot].camera.position, weight: 1 - blend });
       const pose = resolveCardPose(tr, camDirs, viewerPos);
+      const outwardNormal = pose.normal;
       if (!pose.flat) pose.normal = this._smoothNormal(tr.id, pose.normal, nowMs);
+      const bowAlign = outwardNormal[0] * pose.normal[0] + outwardNormal[1] * pose.normal[1];
 
       const card = this._acquireCard(shown);
       const weights = card.material.uniforms.uCamWeight.value;
@@ -511,7 +530,14 @@ export class FreeViewpointFusion {
         card.rotation.y = Math.atan2(pose.normal[0], pose.normal[1]);
         card.scale.set(pose.halfWidth * 2, pose.height, 1);
       }
+      let firstSeenMs = this._firstSeenStates.get(tr.id);
+      if (firstSeenMs === undefined) {
+        firstSeenMs = nowMs;
+        this._firstSeenStates.set(tr.id, firstSeenMs);
+      }
+      card.material.uniforms.uFadeOpacity.value = THREE.MathUtils.clamp((nowMs - firstSeenMs) / 160, 0.08, 1.0);
       card.material.uniforms.uFlat.value = pose.flat ? 1.0 : 0.0;
+      card.material.uniforms.uCardBow.value = pose.flat ? 0.0 : CARD_BOW_DEPTH * bowAlign;
       card.material.uniforms.uSupportRadius.value = tr.exactTrack ? SUPPORT_RADIUS_EXACT : SUPPORT_RADIUS_VISUAL;
       card.material.uniforms.uSelf.value = shown;
       card.material.uniforms.uCardWidth.value = pose.halfWidth * 2;
@@ -529,8 +555,26 @@ export class FreeViewpointFusion {
       shadow.material.uniforms.uBodyHeight.value = tr.height;
     });
 
+    // 按距主观察相机由远及近赋予递增 renderOrder，根除半透明边缘先写深度切穿后方重叠人物的问题
+    if (entries.length > 1) {
+      const orderIndices = entries.map((_, idx) => idx);
+      orderIndices.sort((a, b) => {
+        const ta = entries[a].tr;
+        const tb = entries[b].tr;
+        const da = (ta.x - viewerPos.x) ** 2 + (ta.y - viewerPos.y) ** 2 + (ta.z - viewerPos.z) ** 2;
+        const db = (tb.x - viewerPos.x) ** 2 + (tb.y - viewerPos.y) ** 2 + (tb.z - viewerPos.z) ** 2;
+        return db - da;
+      });
+      orderIndices.forEach((cardIdx, rank) => {
+        this._cardPool[cardIdx].renderOrder = 2 + rank;
+      });
+    } else if (entries.length === 1) {
+      this._cardPool[0].renderOrder = 2;
+    }
+
     for (const id of this._camStates.keys()) if (!seenIds.has(id)) this._camStates.delete(id);
     for (const id of this._yawStates.keys()) if (!seenIds.has(id)) this._yawStates.delete(id);
+    for (const id of this._firstSeenStates.keys()) if (!seenIds.has(id)) this._firstSeenStates.delete(id);
 
     const shown = entries.length;
     this._cardUniforms.uTargetCount.value = shown;
@@ -568,10 +612,23 @@ export class FreeViewpointFusion {
       this._renderTile(renderer, this._rtRaw, i);
     }
 
+    // Ping-Pong 交换图集缓冲：上一帧结果作为时域稳像参考，并同步最新图集纹理引用
+    const prevTargetRef = this._rtAtlas;
+    this._rtAtlas = this._rtAtlasPrev;
+    this._rtAtlasPrev = prevTargetRef;
+    this._cardUniforms.uMatteAtlas.value = this._rtAtlas.texture;
+
     const refine = this._refineMat.uniforms;
     this._quad.material = this._refineMat;
+    refine.uPrevAtlas.value = this._rtAtlasPrev.texture;
     for (let i = 0; i < MAX_CAMS; i++) {
-      if (!this._slotPairs[i]) continue;
+      if (!this._slotPairs[i]) {
+        this._prevSlotCamIds[i] = null;
+        continue;
+      }
+      const camId = slotCams[i].id;
+      const sameSlotCam = this._prevSlotCamIds[i] === camId;
+      refine.uTemporalBlend.value = sameSlotCam ? 0.38 : 0.0;
       refine.uTileRect.value.set(
         (i % ATLAS_COLS) / ATLAS_COLS,
         Math.floor(i / ATLAS_COLS) / ATLAS_ROWS,
@@ -579,6 +636,7 @@ export class FreeViewpointFusion {
         1 / ATLAS_ROWS
       );
       this._renderTile(renderer, this._rtAtlas, i);
+      this._prevSlotCamIds[i] = camId;
     }
 
     renderer.setRenderTarget(prevTarget);
@@ -597,6 +655,7 @@ export class FreeViewpointFusion {
   dispose() {
     this._rtRaw.dispose();
     this._rtAtlas.dispose();
+    this._rtAtlasPrev.dispose();
     this._rawMat.dispose();
     this._refineMat.dispose();
     this._quad.geometry.dispose();

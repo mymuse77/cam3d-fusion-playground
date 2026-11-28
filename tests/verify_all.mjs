@@ -8,10 +8,10 @@ import { CameraScheduler } from '../src/utils/cameraScheduler.js';
 import { MultiProjectorManager } from '../src/utils/multiProjector.js';
 import { PTZController } from '../src/utils/ptzController.js';
 import { Geofence3D, TargetVisualManager } from '../src/utils/geofenceAndVisuals.js';
-import { VideoStreamManager } from '../src/utils/videoStreamManager.js';
-import { extractForegroundBlobsFromRgba } from '../src/utils/videoBillboard.js';
+import { VideoStreamManager, computeClockSyncAction, updateAdaptiveBackgroundRgba } from '../src/utils/videoStreamManager.js';
+import { extractForegroundBlobsFromRgba, sampleBoxAppearance, smoothValueAdaptive, computeMaskAtlasTiles } from '../src/utils/videoBillboard.js';
 import { resolveCardPose, selectPrimaryCamera } from '../src/utils/freeViewpointFusion.js';
-import { extractOccupancyPeaks } from '../src/utils/occupancyLocator.js';
+import { extractOccupancyPeaks, prunePhantomPeaks } from '../src/utils/occupancyLocator.js';
 import { solveColorGains } from '../src/utils/autoColorMatcher.js';
 import { solveCameraPnP } from '../src/utils/webCalibrator.js';
 
@@ -463,4 +463,267 @@ if (typeof globalThis.document === 'undefined') {
   assert.deepEqual(gains.get('iso'), [1, 1, 1], '没有任何配对的相机增益应为 1');
 
   console.log(`[PASS] 11. 自动色彩匹配求解（增益 b=${gains.get('b').map((g) => g.toFixed(3))}，孤立相机 [1,1,1]）`);
+}
+
+// ==========================================
+// 12. 占据度贪心射线排他去幻影（prunePhantomPeaks）：剔除交叉假峰并保护已跟踪成熟目标
+// ==========================================
+{
+  const cellSize = 0.1;
+  const toGrid = (wx, wz) => ({ col: wx / cellSize + 50, row: wz / cellSize + 50 });
+  const cellToWorld = (col, row) => ({ x: (col - 50) * cellSize, y: 0, z: (row - 50) * cellSize });
+
+  const cams = [
+    { x: -6, y: 3.2, z: 6 },
+    { x: 6, y: 3.2, z: 6 },
+    { x: 0, y: 3.5, z: 9 }
+  ];
+
+  // 真实目标 A (-2, 2) 与 B (2, 2) 均被 3 路相机同时看到；
+  // cam[0]->A 与 cam[1]->B 的视线在后方 (0, 0) 精确交汇形成 2 路交叉幻影峰
+  const gA = toGrid(-2, 2);
+  const gB = toGrid(2, 2);
+  const gGhost = toGrid(0, 0);
+
+  const peakA = { col: gA.col, row: gA.row, score: 0.95, nCams: 3, heightCount: 7, area: 0.28 };
+  const peakB = { col: gB.col, row: gB.row, score: 0.92, nCams: 3, heightCount: 7, area: 0.28 };
+  const peakGhost = { col: gGhost.col, row: gGhost.row, score: 0.84, nCams: 2, heightCount: 6, area: 0.24 };
+
+  const kept = prunePhantomPeaks([peakGhost, peakA, peakB], cams, cellToWorld);
+  assert.equal(kept.length, 2, `应剔除后方交叉幻影峰并保留 2 个真实目标，实际保留 ${kept.length}`);
+  assert.ok(!kept.includes(peakGhost), '交叉幻影峰必须被射线排他规则剔除');
+
+  // 若 (0, 0) 处已存在稳定跟踪中的成熟目标，则即使短暂落入前人视线阴影也予以保留
+  const keptWithMature = prunePhantomPeaks(
+    [peakGhost, peakA, peakB],
+    cams,
+    cellToWorld,
+    [{ x: 0.1, y: 0, z: -0.05, radius: 0.32, height: 1.7 }]
+  );
+  assert.equal(keptWithMature.length, 3, '存在成熟轨迹背书的目标不应被误删');
+
+  console.log('[PASS] 12. 占据度贪心射线排他去幻影（剔除视线交叉幻影峰 + 成熟轨迹保护）');
+}
+
+// ==========================================
+// 13. 跨镜颜色外观亲和度（Appearance ReID）：无固定局部 ID 下的近距交汇防串号
+// ==========================================
+{
+  const tracker = new MultiCamTracker3D({ personThreshold: 0.9 });
+  const appOrange = [0.95, 0.32, 0.1, 0.2, 0.22, 0.25];
+  const appBlue = [0.12, 0.55, 0.95, 0.85, 0.88, 0.92];
+  let seq = 1;
+  let idOrange = null;
+  let idBlue = null;
+  let swaps = 0;
+
+  for (let step = 0; step < 12; step++) {
+    const nowMs = 2000 + step * 100;
+    // 两人在 step=5..6 贴近到 0.36m 擦肩而过，且每帧观测均为全新自增 ID（模拟占据度峰值无局部 ID 场景）
+    const xO = -1.5 + step * 0.3;
+    const zO = -0.18;
+    const xB = 1.5 - step * 0.3;
+    const zB = 0.18;
+
+    // 在最接近的第 5 帧故意注入微幅横向位置扰动，考验颜色外观亲和度的抗串号能力
+    const jitter = step === 5 ? 0.14 : 0;
+    const obs = [
+      { camId: 'occ', localTrackId: seq++, cls: 'target', x: xO, y: 0, z: zO + jitter, distToCam: 1, appearance: appOrange },
+      { camId: 'occ', localTrackId: seq++, cls: 'target', x: xB, y: 0, z: zB - jitter, distToCam: 1, appearance: appBlue }
+    ];
+
+    const snaps = tracker.update(obs, nowMs);
+    assert.equal(snaps.length, 2);
+    // 通过 tracker 内部轨迹外观确认各自归属
+    const trO = snaps.find((s) => Math.hypot(s.x - xO, s.z - zO) <= Math.hypot(s.x - xB, s.z - zB));
+    const trB = snaps.find((s) => s !== trO);
+    if (step === 0) {
+      idOrange = trO.globalId;
+      idBlue = trB.globalId;
+    } else if (step >= 8) {
+      if (trO.globalId !== idOrange || trB.globalId !== idBlue) swaps++;
+    }
+  }
+  assert.equal(swaps, 0, `携带外观颜色特征后近距擦肩不应发生 ID 交换，实际交换: ${swaps}`);
+
+  // 验证 sampleBoxAppearance 能正确提取上橙下蓝特征
+  const w = 40, h = 40;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      rgba[p] = y < 20 ? 240 : 30;
+      rgba[p + 1] = 80;
+      rgba[p + 2] = y < 20 ? 20 : 220;
+      rgba[p + 3] = 255;
+    }
+  }
+  const feat = sampleBoxAppearance(rgba, w, h, [0, 0, 400, 400], 400, 400);
+  assert.ok(feat && feat[0] > 0.8 && feat[5] > 0.8, `上下半身颜色采样异常: ${feat}`);
+  console.log('[PASS] 13. 跨镜颜色外观亲和度追踪（无局部 ID 近距擦肩 0 次串号）');
+}
+
+// ==========================================
+// 14. 多路视频锁相环（PLL）时钟同步 & 在线双速率静止掩膜背景更新
+// ==========================================
+{
+  // A. PLL 时钟同步：微漂移平滑调速、跨循环边界环绕计算与大偏差硬跳转
+  const locked = computeClockSyncAction(5.01, 5.02, 20);
+  assert.equal(locked.mode, 'locked');
+  assert.equal(locked.playbackRate, 1.0);
+
+  // 主时钟已循环到 0.05s，从机仍在 19.95s（落后 0.10s）-> 应加速追赶而非反向倒退
+  const wrapCatchup = computeClockSyncAction(19.95, 0.05, 20);
+  assert.equal(wrapCatchup.mode, 'rate');
+  assert.ok(wrapCatchup.playbackRate > 1.02 && wrapCatchup.playbackRate <= 1.08, `跨环加速倍率异常: ${wrapCatchup.playbackRate}`);
+
+  // 从机超前 0.08s -> 应微幅减速
+  const slowDown = computeClockSyncAction(8.08, 8.0, 20);
+  assert.equal(slowDown.mode, 'rate');
+  assert.ok(slowDown.playbackRate < 0.98 && slowDown.playbackRate >= 0.92);
+
+  // 失步 0.9s -> 硬跳转追齐
+  const hardSeek = computeClockSyncAction(4.1, 5.0, 20);
+  assert.equal(hardSeek.mode, 'seek');
+  assert.ok(Math.abs(hardSeek.targetTime - 5.0) < 1e-6);
+
+  // B. 在线双速率自适应背景更新：运动区零污染，新静止托盘自动沉降进底图
+  const bg = new Uint8ClampedArray([100, 100, 100, 255, 100, 100, 100, 255]);
+  const prev = new Uint8ClampedArray(bg);
+  const counts = new Uint8Array(2);
+
+  for (let tick = 0; tick < 12; tick++) {
+    // 像素 0：持续闪烁变化（模拟行人不断走过）；像素 1：新放下的黄色托盘保持静止 (200, 180, 60)
+    const movingVal = tick % 2 === 0 ? 20 : 230;
+    const curr = new Uint8ClampedArray([movingVal, movingVal, movingVal, 255, 200, 180, 60, 255]);
+    updateAdaptiveBackgroundRgba(bg, curr, prev, counts, { settleTicks: 6, settleAlpha: 0.35 });
+  }
+  assert.equal(bg[0], 100, `运动行人经过的像素绝不能污染背景底图，实际 bg[0]=${bg[0]}`);
+  assert.equal(counts[0], 0);
+  assert.ok(bg[4] > 180 && bg[6] < 70, `长期静止的新托盘应自动融合沉降进背景，实际 RGB=[${bg[4]},${bg[5]},${bg[6]}]`);
+
+  console.log('[PASS] 14. 多路视频 PLL 平滑时钟同步 & 在线静止掩膜自适应背景更新');
+}
+
+// ==========================================
+// 15. 立牌自适应死区平滑滤波（smoothValueAdaptive）：压制微抖并快速响应真实运动
+// ==========================================
+{
+  const deadband = 0.06;
+  // 微小抖动（<= deadband）：单步变化必须受到强压制（< 20% 抖动幅值）
+  const jitter = 0.04;
+  const microFiltered = smoothValueAdaptive(1.0, 1.0 + jitter, deadband);
+  assert.ok(
+    Math.abs(microFiltered - 1.0) < jitter * 0.2,
+    `微小抖动响应过大，未起到防闪烁平滑效果: ${microFiltered - 1.0}`
+  );
+
+  // 真实快速移动（> 3 * deadband）：单步响应必须敏捷（>= 45% 目标位移）
+  const largeStep = 0.5;
+  const macroFiltered = smoothValueAdaptive(1.0, 1.0 + largeStep, deadband);
+  assert.ok(
+    macroFiltered - 1.0 >= largeStep * 0.45,
+    `大幅移动响应过慢，可能造成拖尾: ${macroFiltered - 1.0}`
+  );
+
+  console.log(
+    `[PASS] 15. 立牌自适应死区平滑滤波（微抖单步=${((microFiltered - 1.0) / jitter * 100).toFixed(1)}%，大步响应=${((macroFiltered - 1.0) / largeStep * 100).toFixed(1)}%）`
+  );
+}
+
+// ==========================================
+// 16. AI 掩膜多网格布局映射与防撞色前景提取（方案一核心回归）
+// ==========================================
+{
+  const tiles2x1 = computeMaskAtlasTiles(['c0', 'c1'], [2, 1]);
+  assert.deepEqual(tiles2x1.get('c0'), [0, 0, 0.5, 1]);
+  assert.deepEqual(tiles2x1.get('c1'), [0.5, 0, 0.5, 1]);
+
+  const tiles2x2 = computeMaskAtlasTiles(['t0', 't1', 't2', 't3'], [2, 2]);
+  assert.deepEqual(tiles2x2.get('t0'), [0, 0.5, 0.5, 0.5]);
+  assert.deepEqual(tiles2x2.get('t3'), [0.5, 0, 0.5, 0.5]);
+
+  const tiles2x3 = computeMaskAtlasTiles(['a', 'b', 'c', 'd', 'e', 'f'], [2, 3]);
+  assert.ok(Math.abs(tiles2x3.get('a')[1] - 2 / 3) < 1e-6);
+  assert.ok(Math.abs(tiles2x3.get('f')[1]) < 1e-6);
+
+  // 人物与地板完全同色（vid === bg，diff = 0），仅依靠 AI 掩膜仍应检出完整人体框
+  const w = 160, h = 90;
+  const identical = new Uint8ClampedArray(w * h * 4);
+  const maskRgba = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h * 4; i += 4) {
+    identical[i] = 120; identical[i + 1] = 120; identical[i + 2] = 120; identical[i + 3] = 255;
+    maskRgba[i + 3] = 255;
+  }
+  for (let y = 30; y <= 70; y++) {
+    for (let x = 72; x <= 84; x++) {
+      const p = (y * w + x) * 4;
+      maskRgba[p] = 240; maskRgba[p + 1] = 240; maskRgba[p + 2] = 240;
+    }
+  }
+  const noMaskBlobs = extractForegroundBlobsFromRgba(identical, identical, w, h, 1280, 720, 30, null);
+  assert.equal(noMaskBlobs.length, 0, '无掩膜且完全同色时差分应检出 0 框');
+
+  const withMaskBlobs = extractForegroundBlobsFromRgba(identical, identical, w, h, 1280, 720, 30, maskRgba);
+  assert.equal(withMaskBlobs.length, 1, '融合 AI 掩膜后即使人物与地面完全同色也应完整检出 1 个前景框');
+  const [u1, v1, u2, v2] = withMaskBlobs[0];
+  assert.ok(u1 < 590 && u2 > 665 && v1 < 250 && v2 > 550, `掩膜保底前景框范围异常: ${withMaskBlobs[0]}`);
+
+  console.log(`[PASS] 16. AI 掩膜多网格映射（2x1/2x2/2x3）与防撞色前景检出 -> bbox=[${withMaskBlobs[0].map((n) => Math.round(n)).join(', ')}]`);
+}
+
+// ==========================================
+// 17. 实操工作台：相机动态启用/禁用/删除 & PnP 逐点重投影误差回显
+// ==========================================
+{
+  const scene = new THREE.Scene();
+  const mgr = new MultiProjectorManager(scene);
+  const mainCam = new THREE.PerspectiveCamera(50, 16 / 9, 0.5, 200);
+  mainCam.position.set(0, 12, 20);
+  mainCam.lookAt(0, 0, 0);
+  mainCam.updateMatrixWorld(true);
+
+  const scheduler = new CameraScheduler(mgr, mainCam, new THREE.Group(), () => new THREE.Vector3(0, 0, 0));
+  const c1 = new THREE.PerspectiveCamera(45, 16 / 9, 0.5, 50);
+  c1.position.set(-5, 6, 8);
+  c1.lookAt(0, 0, 0);
+  c1.updateMatrixWorld(true);
+  const c2 = new THREE.PerspectiveCamera(45, 16 / 9, 0.5, 50);
+  c2.position.set(5, 6, 8);
+  c2.lookAt(0, 0, 0);
+  c2.updateMatrixWorld(true);
+
+  const intr = { width: 1920, height: 1080, fx: 1300, fy: 1300, cx: 960, cy: 540, fovY: 45 };
+  scheduler.registerCamera({ id: 'c1', name: 'C1', type: 'fixed', camera: c1, intrinsics: intr, distortion: {}, texture: mgr.sharedUniforms.uVideoTex.value[0] });
+  scheduler.registerCamera({ id: 'c2', name: 'C2', type: 'fixed', camera: c2, intrinsics: intr, distortion: {}, texture: mgr.sharedUniforms.uVideoTex.value[0] });
+
+  scheduler.update(1000, true);
+  assert.equal(scheduler.activeIds.size, 2);
+
+  scheduler.setCameraEnabled('c1', false);
+  assert.equal(scheduler.activeIds.has('c1'), false, '禁用相机后应立即移出激活槽位');
+  assert.equal(scheduler.activeIds.has('c2'), true);
+
+  assert.equal(scheduler.removeCamera('c1'), true);
+  assert.equal(scheduler.logicalCameras.length, 1, '移除相机后逻辑池数量应减少');
+
+  // 检验 solveCameraPnP 返回的逐点重投影数组与外点识别
+  const pts3D = [
+    [-2, 2, -2], [2, 2, -2], [-2, 0, -2], [2, 0, -2],
+    [-1, 1.5, 1], [1.5, 1, 1.5], [1.5, 0.5, -1], [0, 0, 0]
+  ];
+  const pts2D = pts3D.map(([x, y, z]) => {
+    const vp = new THREE.Vector3(x, y, z).applyMatrix4(c2.matrixWorldInverse);
+    const px = projectCameraPointToPixel(vp, intr, {});
+    assert.ok(px, '测试控制点应在视野内');
+    return [px.u, px.v];
+  });
+  pts2D[7] = [pts2D[7][0] + 85, pts2D[7][1] - 40];
+  const res = solveCameraPnP({ pts3D, pts2D, intrinsics: intr, distortion: {}, useRansac: true });
+  assert.equal(res.reprojectedPts2D.length, 8);
+  assert.equal(res.pointErrorsPx.length, 8);
+  assert.ok(res.pointErrorsPx[0] < 0.5, `内点重投影误差过大: ${res.pointErrorsPx[0]}`);
+  assert.ok(res.pointErrorsPx[7] > 70, `外点应暴露高误差以便界面标红提示，实际: ${res.pointErrorsPx[7]}`);
+
+  console.log(`[PASS] 17. 实操工作台（相机开关与删除 + PnP 逐点误差回显 内点=${res.pointErrorsPx[0]}px / 外点=${res.pointErrorsPx[7]}px）`);
 }

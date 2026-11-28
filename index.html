@@ -65,6 +65,23 @@
       border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; cursor: crosshair; display: block;
     }
     #calib-summary { margin: 8px 0; font-family: monospace; font-size: 12px; color: #fde047; }
+
+    #pip-panel {
+      display: none; position: fixed; right: 16px; bottom: 16px; z-index: 25; width: 344px;
+      background: rgba(15, 23, 42, 0.92); color: #e2e8f0;
+      border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 8px; padding: 10px;
+      backdrop-filter: blur(8px); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55); font-size: 11px;
+    }
+    .pip-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 6px; }
+    #pip-title { font-weight: 600; color: #38bdf8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #pip-canvas {
+      width: 100%; aspect-ratio: 16 / 9; background: #020617;
+      border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; display: block;
+    }
+    .pip-controls { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
+    .pip-controls button { padding: 3px 7px; font-size: 11px; }
+    #pip-seek { flex: 1; accent-color: #38bdf8; cursor: pointer; }
+    #pip-time { font-family: monospace; color: #94a3b8; min-width: 68px; text-align: right; }
   </style>
 </head>
 <body>
@@ -99,8 +116,22 @@
       <div class="file-row">
         <label>练习 1：选择目标监控并接入本地视频 / 远程流</label>
         <select id="stream-cam-select"></select>
+        <div class="btn-row">
+          <button id="btn-add-cam">+ 新增监控</button>
+          <button id="btn-del-cam" class="secondary">删除监控</button>
+          <label class="checkbox-row" style="margin:0 0 0 auto;">
+            <input type="checkbox" id="cam-enabled-toggle" checked />
+            启用该路
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="btn-fly-cam">飞入监控视角</button>
+          <button id="btn-exit-fly" class="secondary">恢复自由视角</button>
+          <button id="btn-toggle-pip" class="secondary">原画 PIP</button>
+        </div>
       </div>
       <div class="file-row">
+        <label>本地视频文件（支持暂停/单帧挑选标定帧）</label>
         <input type="file" id="video-upload" accept="video/*" />
       </div>
       <div class="file-row">
@@ -110,13 +141,29 @@
           <button id="btn-reset-canvas" class="secondary">恢复测试画布</button>
         </div>
       </div>
+      <div class="file-row">
+        <label>静态背景底图（手动上传 PNG/JPG 或一键重采）</label>
+        <input type="file" id="bg-upload" accept="image/*" />
+        <div class="btn-row">
+          <button id="btn-resample-bg" class="secondary">一键重采干净底图</button>
+        </div>
+      </div>
 
       <div class="file-row">
         <label>练习 5：上传自定义 GLB 模型（支持离线 Draco）</label>
         <input type="file" id="glb-upload" accept=".glb,.gltf" />
+        <div class="btn-row" style="align-items:center;">
+          <select id="glb-scale-select" style="width:auto;flex:1;">
+            <option value="1" selected>单位缩放: 1x (米)</option>
+            <option value="0.01">单位缩放: 0.01x (厘米→米)</option>
+            <option value="0.001">单位缩放: 0.001x (毫米→米)</option>
+            <option value="10">单位缩放: 10x (放大10倍)</option>
+          </select>
+          <button id="btn-rotate-glb" class="secondary">旋转 +90°</button>
+        </div>
         <label class="checkbox-row">
           <input type="checkbox" id="glb-auto-center" checked />
-          上传后自动居中落底并适配视角
+          上传/缩放后自动居中落底并适配视角
         </label>
       </div>
       <div class="file-row">
@@ -157,6 +204,24 @@
         <button id="btn-calib-solve">前端求解并应用外参</button>
         <button id="btn-calib-export" class="secondary">导出标定配点 JSON</button>
       </div>
+    </div>
+  </div>
+
+  <div id="pip-panel">
+    <div class="pip-header">
+      <span id="pip-title">原画对照: -</span>
+      <div style="display:flex;gap:4px;">
+        <button id="btn-pip-half" class="secondary" style="padding:2px 6px;font-size:11px;">50% 叠画</button>
+        <button id="btn-pip-close" class="secondary" style="padding:2px 6px;font-size:11px;">关闭</button>
+      </div>
+    </div>
+    <canvas id="pip-canvas" width="320" height="180"></canvas>
+    <div class="pip-controls">
+      <button id="btn-pip-play" class="secondary">暂停</button>
+      <button id="btn-pip-prev" class="secondary">-1帧</button>
+      <button id="btn-pip-next" class="secondary">+1帧</button>
+      <input type="range" id="pip-seek" min="0" max="100" step="0.1" value="0" />
+      <span id="pip-time">0.0s</span>
     </div>
   </div>
 

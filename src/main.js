@@ -73,7 +73,15 @@ scene.add(avatarMgr.group);
 const alarmBanner = document.getElementById('alarm-banner');
 const statusBar = document.getElementById('status-bar');
 const streamCamSelect = document.getElementById('stream-cam-select');
+const camEnabledToggle = document.getElementById('cam-enabled-toggle');
 const foregroundModeSelect = document.getElementById('foreground-mode-select');
+const pipPanel = document.getElementById('pip-panel');
+const pipTitle = document.getElementById('pip-title');
+const pipCanvas = document.getElementById('pip-canvas');
+const pipCtx = pipCanvas?.getContext('2d');
+const pipPlayBtn = document.getElementById('btn-pip-play');
+const pipSeek = document.getElementById('pip-seek');
+const pipTimeEl = document.getElementById('pip-time');
 
 // ==========================================
 // 2. 初始化多路投影管理器、视线焦点调度器与流生命周期管理器
@@ -169,6 +177,23 @@ function refreshStreamCameraSelect(cameras) {
   }
 }
 
+function selectActiveCamera(camId) {
+  const item = scheduler.getCameraById(camId);
+  if (!item) return;
+  if (streamCamSelect.value !== camId) streamCamSelect.value = camId;
+  if (camEnabledToggle) camEnabledToggle.checked = item.enabled !== false;
+  if (tuneState.selectedId !== camId) {
+    tuneState.selectedId = camId;
+    camSelectCtrl.updateDisplay();
+  }
+  loadSelectedCamToGui();
+  if (pipPanel?.style.display === 'block' && pipTitle) {
+    pipTitle.textContent = `原画对照: ${item.name || item.id}`;
+  }
+}
+
+streamCamSelect.onchange = () => selectActiveCamera(streamCamSelect.value);
+
 async function applyCamerasConfig(config) {
   currentConfig = config;
   scheduler.clearAll();
@@ -204,12 +229,11 @@ async function applyCamerasConfig(config) {
   }
 
   if (config.scene?.maskAtlasUrl) {
-    billboardMgr.setMaskAtlas(config.scene.maskAtlasUrl, config.scene.maskCamOrder);
+    billboardMgr.setMaskAtlas(config.scene.maskAtlasUrl, config.scene.maskCamOrder, config.scene.maskAtlasGrid);
   }
 
   const colors = ['#00e5ff', '#ff9f1c', '#a855f7'];
   config.cameras.forEach((cfg, idx) => {
-    if (cfg.enabled === false) return;
     const intr = { ...cfg.intrinsics };
     const dist = { k1: 0, k2: 0, p1: 0, p2: 0, ...(cfg.distortion || {}) };
     const colorAdjust = { brightness: 0, contrast: 1, saturation: 1, ...(cfg.colorAdjust || {}) };
@@ -242,6 +266,7 @@ async function applyCamerasConfig(config) {
       id: cfg.id,
       name: cfg.name || cfg.id,
       type: cfg.type || 'fixed',
+      enabled: cfg.enabled !== false,
       camera: cam,
       intrinsics: intr,
       distortion: dist,
@@ -274,6 +299,8 @@ async function applyCamerasConfig(config) {
   updateStatusBar();
   refreshTuneCameraOptions();
   refreshStreamCameraSelect(scheduler.logicalCameras);
+  syncTuneRangesToScene();
+  if (scheduler.logicalCameras[0]) selectActiveCamera(scheduler.logicalCameras[0].id);
 }
 
 fetch('/config/park_cameras.json')
@@ -320,11 +347,247 @@ document.getElementById('btn-reset-canvas').onclick = () => {
   updateStatusBar(`[${targetId}] 已恢复动态测试画布`);
 };
 
+// 新增 / 删除 / 单路开关监控相机
+let customCamCounter = 1;
+document.getElementById('btn-add-cam').onclick = () => {
+  while (scheduler.getCameraById(`cam_custom_${customCamCounter}`)) customCamCounter++;
+  const camId = `cam_custom_${customCamCounter++}`;
+  const box = new THREE.Box3().setFromObject(activeParkModel);
+  const span = box.isEmpty() ? 40 : Math.max(box.getSize(new THREE.Vector3()).length(), 40);
+  const far = Math.max(60, Math.round(span * 1.5));
+  const intr = {
+    width: 1920,
+    height: 1080,
+    fx: 1300,
+    fy: 1300,
+    cx: 960,
+    cy: 540,
+    fovY: 45,
+    depthFovScale: 1.15,
+    near: 0.5,
+    far
+  };
+  const dist = { k1: 0, k2: 0, p1: 0, p2: 0 };
+  const colorAdjust = { brightness: 0, contrast: 1, saturation: 1 };
+  const cam = new THREE.PerspectiveCamera(intr.fovY * intr.depthFovScale, 16 / 9, intr.near, intr.far);
+  cam.position.copy(mainCamera.position);
+  cam.lookAt(controls.target);
+  syncDepthCameraFromIntrinsics(cam, intr);
+  cam.updateMatrixWorld(true);
+
+  const colors = ['#00e5ff', '#ff9f1c', '#a855f7'];
+  const asset = createTestCanvasTexture(camId.toUpperCase(), colors[scheduler.logicalCameras.length % colors.length]);
+  scheduler.registerCamera({
+    id: camId,
+    name: `自定义监控 ${customCamCounter - 1}`,
+    type: 'fixed',
+    enabled: true,
+    camera: cam,
+    intrinsics: intr,
+    distortion: dist,
+    colorAdjust,
+    texture: asset.texture
+  });
+  streamMgr.bindCanvas(camId, asset);
+  bboxProjectors.set(camId, new BBoxProjector(cam, intr, dist, walkableMeshes));
+  groundGrid.setCoverageCameras(scheduler.logicalCameras.map((item) => item.camera));
+  scheduler.update(performance.now(), true);
+  streamMgr.syncActiveCameras(scheduler.activeIds, performance.now());
+  projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
+  refreshTuneCameraOptions();
+  refreshStreamCameraSelect(scheduler.logicalCameras);
+  selectActiveCamera(camId);
+  updateStatusBar(`已新增相机 [${camId}]（初始位姿已对齐当前观察视角）`);
+};
+
+document.getElementById('btn-del-cam').onclick = () => {
+  const targetId = streamCamSelect.value || tuneState.selectedId;
+  if (!targetId) return;
+  if (scheduler.logicalCameras.length <= 1) {
+    return alert('至少需保留 1 路监控相机');
+  }
+  scheduler.removeCamera(targetId);
+  streamMgr.releaseCamera(targetId);
+  bboxProjectors.delete(targetId);
+  if (ptzItem?.id === targetId) ptzItem = null;
+  groundGrid.setCoverageCameras(scheduler.logicalCameras.map((item) => item.camera));
+  streamMgr.syncActiveCameras(scheduler.activeIds, performance.now());
+  projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
+  refreshTuneCameraOptions();
+  refreshStreamCameraSelect(scheduler.logicalCameras);
+  if (scheduler.logicalCameras[0]) selectActiveCamera(scheduler.logicalCameras[0].id);
+  updateStatusBar(`已移除监控 [${targetId}]`);
+};
+
+if (camEnabledToggle) {
+  camEnabledToggle.onchange = (e) => {
+    const targetId = streamCamSelect.value || tuneState.selectedId;
+    if (!targetId) return;
+    scheduler.setCameraEnabled(targetId, e.target.checked);
+    streamMgr.syncActiveCameras(scheduler.activeIds, performance.now());
+    projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
+    updateStatusBar(`[${targetId}] 已${e.target.checked ? '启用' : '禁用'}投影`);
+  };
+}
+
+// 静态背景底图手动上传与一键重采
+document.getElementById('bg-upload').onchange = (e) => {
+  const file = e.target.files[0];
+  const targetId = streamCamSelect.value || scheduler.logicalCameras[0]?.id;
+  if (!file || !targetId) return;
+  streamMgr.bindLocalBackgroundFile(targetId, file);
+};
+
+document.getElementById('btn-resample-bg').onclick = () => {
+  const targetId = streamCamSelect.value || scheduler.logicalCameras[0]?.id;
+  if (!targetId) return;
+  streamMgr.resetAutoBackground(targetId);
+};
+
+// 一键飞入监控第一视角（Fly-to）+ 原画 PIP 验收浮窗控制
+let savedFreeView = null;
+let flyAnim = null;
+let preHalfOpacity = null;
+
+function openPipPanel(camId) {
+  if (!pipPanel) return;
+  const item = scheduler.getCameraById(camId);
+  pipPanel.style.display = 'block';
+  if (pipTitle) pipTitle.textContent = `原画对照: ${item?.name || camId}`;
+}
+
+document.getElementById('btn-fly-cam').onclick = () => {
+  const camId = streamCamSelect.value || tuneState.selectedId;
+  const item = scheduler.getCameraById(camId);
+  if (!item) return;
+  if (!savedFreeView) {
+    savedFreeView = {
+      pos: mainCamera.position.clone(),
+      target: controls.target.clone(),
+      fov: mainCamera.fov
+    };
+  }
+  item.camera.updateMatrixWorld(true);
+  const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(item.camera.quaternion);
+  const lookDist = Math.min((item.camera.far || 40) * 0.35, 14);
+  flyAnim = {
+    startMs: performance.now(),
+    durationMs: 450,
+    fromPos: mainCamera.position.clone(),
+    toPos: item.camera.position.clone(),
+    fromTarget: controls.target.clone(),
+    toTarget: item.camera.position.clone().addScaledVector(dir, lookDist),
+    fromFov: mainCamera.fov,
+    toFov: item.intrinsics.fovY || 45
+  };
+  openPipPanel(item.id);
+  updateStatusBar(`[${item.id}] 已切入监控第一视角验收（可搭配右下角原画 PIP 与 50% 叠画核对）`);
+};
+
+document.getElementById('btn-exit-fly').onclick = () => {
+  if (!savedFreeView) return;
+  flyAnim = {
+    startMs: performance.now(),
+    durationMs: 450,
+    fromPos: mainCamera.position.clone(),
+    toPos: savedFreeView.pos.clone(),
+    fromTarget: controls.target.clone(),
+    toTarget: savedFreeView.target.clone(),
+    fromFov: mainCamera.fov,
+    toFov: savedFreeView.fov
+  };
+  savedFreeView = null;
+  updateStatusBar('已恢复自由观察视角');
+};
+
+document.getElementById('btn-toggle-pip').onclick = () => {
+  if (!pipPanel) return;
+  if (pipPanel.style.display === 'block') {
+    pipPanel.style.display = 'none';
+  } else {
+    openPipPanel(streamCamSelect.value || tuneState.selectedId);
+  }
+};
+
+document.getElementById('btn-pip-close').onclick = () => {
+  if (pipPanel) pipPanel.style.display = 'none';
+};
+
+document.getElementById('btn-pip-half').onclick = () => {
+  if (preHalfOpacity === null) {
+    preHalfOpacity = state.opacity;
+    state.opacity = 0.5;
+  } else {
+    state.opacity = preHalfOpacity;
+    preHalfOpacity = null;
+  }
+  projectorMgr.sharedUniforms.uOpacity.value = state.opacity;
+  f1.controllersRecursive().forEach((c) => c.updateDisplay());
+};
+
+if (pipPlayBtn) {
+  pipPlayBtn.onclick = () => {
+    const vid = streamMgr.getVideoElement(streamCamSelect.value || tuneState.selectedId);
+    if (!vid) return;
+    if (vid.paused) vid.play().catch(() => {});
+    else vid.pause();
+  };
+}
+
+const stepPipFrame = (deltaSec) => {
+  const camId = streamCamSelect.value || tuneState.selectedId;
+  const vid = streamMgr.getVideoElement(camId);
+  if (!vid || !Number.isFinite(vid.duration)) return;
+  vid.pause();
+  vid.currentTime = THREE.MathUtils.clamp(vid.currentTime + deltaSec, 0, Math.max(vid.duration - 0.01, 0));
+  const item = scheduler.getCameraById(camId);
+  if (item?.texture) item.texture.needsUpdate = true;
+};
+
+document.getElementById('btn-pip-prev').onclick = () => stepPipFrame(-1 / 30);
+document.getElementById('btn-pip-next').onclick = () => stepPipFrame(1 / 30);
+
+if (pipSeek) {
+  pipSeek.oninput = () => {
+    const camId = streamCamSelect.value || tuneState.selectedId;
+    const vid = streamMgr.getVideoElement(camId);
+    if (!vid || !Number.isFinite(vid.duration) || vid.duration <= 0) return;
+    vid.currentTime = (parseFloat(pipSeek.value) / 100) * vid.duration;
+    const item = scheduler.getCameraById(camId);
+    if (item?.texture) item.texture.needsUpdate = true;
+  };
+}
+
 // 配置支持 Draco 压缩的 GLTFLoader（使用本地静态解码器，支持纯内网）
 const dracoLoader = new DRACOLoader();
 dracoLoader.setDecoderPath('/draco/');
 const gltfLoader = new GLTFLoader();
 gltfLoader.setDRACOLoader(dracoLoader);
+
+function refitActiveParkModel(recenter = false) {
+  if (!activeParkModel) return;
+  if (recenter) {
+    activeParkModel.position.set(0, 0, 0);
+    activeParkModel.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(activeParkModel);
+    if (!box.isEmpty()) {
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      activeParkModel.position.set(-center.x, -box.min.y, -center.z);
+
+      const maxDim = Math.max(size.x, size.y, size.z, 10);
+      controls.target.set(0, size.y * 0.3, 0);
+      mainCamera.position.set(maxDim * 0.9, maxDim * 0.7, maxDim * 1.1);
+      controls.update();
+    }
+  }
+  activeParkModel.updateMatrixWorld(true);
+  walkableMeshes = collectWalkableMeshes(activeParkModel);
+  groundGrid.setWalkableMeshes(walkableMeshes);
+  bboxProjectors.forEach((proj) => proj.setWalkableMeshes(walkableMeshes));
+  projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
+  syncTuneRangesToScene();
+}
 
 function loadSceneModelFromUrl(url, autoCenter = false) {
   return new Promise((resolve, reject) => {
@@ -335,26 +598,13 @@ function loadSceneModelFromUrl(url, autoCenter = false) {
         disposeObject3D(activeParkModel);
 
         activeParkModel = gltf.scene;
-
-        if (autoCenter) {
-          const box = new THREE.Box3().setFromObject(activeParkModel);
-          const center = box.getCenter(new THREE.Vector3());
-          const size = box.getSize(new THREE.Vector3());
-          activeParkModel.position.set(-center.x, -box.min.y, -center.z);
-
-          const maxDim = Math.max(size.x, size.y, size.z, 10);
-          controls.target.set(0, size.y * 0.3, 0);
-          mainCamera.position.set(maxDim * 0.9, maxDim * 0.7, maxDim * 1.1);
-          controls.update();
-        }
+        const scaleSelect = document.getElementById('glb-scale-select');
+        if (scaleSelect) scaleSelect.value = '1';
 
         injectSceneMaterials(activeParkModel);
         scene.add(activeParkModel);
         pointPicker.targetRoot = activeParkModel;
-        walkableMeshes = collectWalkableMeshes(activeParkModel);
-        groundGrid.setWalkableMeshes(walkableMeshes);
-        bboxProjectors.forEach((proj) => proj.setWalkableMeshes(walkableMeshes));
-        projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
+        refitActiveParkModel(autoCenter);
         resolve(activeParkModel);
       },
       undefined,
@@ -367,14 +617,29 @@ function restoreDefaultPracticeScene() {
   scene.remove(activeParkModel);
   disposeObject3D(activeParkModel);
   activeParkModel = createPracticeScene();
+  const scaleSelect = document.getElementById('glb-scale-select');
+  if (scaleSelect) scaleSelect.value = '1';
   injectSceneMaterials(activeParkModel);
   scene.add(activeParkModel);
   pointPicker.targetRoot = activeParkModel;
-  walkableMeshes = collectWalkableMeshes(activeParkModel);
-  groundGrid.setWalkableMeshes(walkableMeshes);
-  bboxProjectors.forEach((proj) => proj.setWalkableMeshes(walkableMeshes));
-  projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
+  refitActiveParkModel(false);
 }
+
+const glbScaleSelect = document.getElementById('glb-scale-select');
+if (glbScaleSelect) {
+  glbScaleSelect.onchange = () => {
+    const s = parseFloat(glbScaleSelect.value) || 1;
+    activeParkModel.scale.setScalar(s);
+    refitActiveParkModel(document.getElementById('glb-auto-center').checked);
+    updateStatusBar(`已调整模型单位缩放: ${s}x`);
+  };
+}
+
+document.getElementById('btn-rotate-glb').onclick = () => {
+  activeParkModel.rotation.y += Math.PI / 2;
+  refitActiveParkModel(document.getElementById('glb-auto-center').checked);
+  updateStatusBar(`模型已顺时针旋转 +90°`);
+};
 
 document.getElementById('btn-load-blender').onclick = async () => {
   try {
@@ -488,7 +753,8 @@ const state = {
   enableMockYolo: false,
   enableGeofenceAlarm: true,
   showGeofence: false,
-  autoColorMatch: true
+  autoColorMatch: true,
+  adaptiveBackground: true
 };
 
 const gui = new GUI({ title: '数字孪生 v3.0 实操控制台' });
@@ -536,26 +802,38 @@ f1.add(state, 'opacity', 0, 1, 0.05).name('融合透明度').onChange((v) => (pr
 f1.add(state, 'feather', 0, 0.2, 0.005).name('边缘羽化').onChange((v) => (projectorMgr.sharedUniforms.uFeather.value = v));
 f1.add(state, 'showHelpers').name('显示视锥体线框').onChange((v) => (helperGroup.visible = v));
 f1.add(state, 'autoColorMatch').name('自动色彩匹配（跨相机）').onChange((v) => colorMatcher.setEnabled(v));
+f1.add(state, 'adaptiveBackground').name('在线自适应背景更新').onChange((v) => (streamMgr.adaptiveBackgroundEnabled = v));
 
 const tuneState = {
   selectedId: 'cam_fixed_01',
   posX: 0, posY: 8, posZ: 10,
   yawDeg: 0, pitchDeg: 0, rollDeg: 0,
-  fovY: 45, k1: 0, k2: 0,
+  fovY: 45, near: 0.5, far: 60,
+  k1: 0, k2: 0,
   brightness: 0, contrast: 1, saturation: 1,
   exportJson: () => exportUpdatedParkJson()
 };
 
 const fTune = gui.addFolder('练习 2 & 4：相机微调与 JSON 导出');
-let camSelectCtrl = fTune.add(tuneState, 'selectedId', ['cam_fixed_01']).name('选中相机').onChange(loadSelectedCamToGui);
+let camSelectCtrl = fTune
+  .add(tuneState, 'selectedId', ['cam_fixed_01'])
+  .name('选中相机')
+  .onChange((id) => selectActiveCamera(id));
+const posXCtrl = fTune.add(tuneState, 'posX', -40, 40, 0.1).name('位置 X').onChange(applyGuiToSelectedCam);
+const posYCtrl = fTune.add(tuneState, 'posY', 0.2, 40, 0.1).name('位置 Y').onChange(applyGuiToSelectedCam);
+const posZCtrl = fTune.add(tuneState, 'posZ', -40, 40, 0.1).name('位置 Z').onChange(applyGuiToSelectedCam);
+const nearCtrl = fTune.add(tuneState, 'near', 0.1, 10, 0.1).name('近裁剪 Near').onChange(applyGuiToSelectedCam);
+const farCtrl = fTune.add(tuneState, 'far', 5, 200, 1).name('远视距 Far').onChange(applyGuiToSelectedCam);
 const tuneCtrls = [
-  fTune.add(tuneState, 'posX', -40, 40, 0.1).name('位置 X').onChange(applyGuiToSelectedCam),
-  fTune.add(tuneState, 'posY', 0.5, 30, 0.1).name('位置 Y').onChange(applyGuiToSelectedCam),
-  fTune.add(tuneState, 'posZ', -40, 40, 0.1).name('位置 Z').onChange(applyGuiToSelectedCam),
+  posXCtrl,
+  posYCtrl,
+  posZCtrl,
   fTune.add(tuneState, 'yawDeg', -180, 180, 0.5).name('水平角 Yaw(°)').onChange(applyGuiToSelectedCam),
   fTune.add(tuneState, 'pitchDeg', -89, 89, 0.5).name('俯仰角 Pitch(°)').onChange(applyGuiToSelectedCam),
   fTune.add(tuneState, 'rollDeg', -45, 45, 0.5).name('滚转角 Roll(°)').onChange(applyGuiToSelectedCam),
   fTune.add(tuneState, 'fovY', 10, 100, 0.5).name('视场角 FOV(°)').onChange(applyGuiToSelectedCam),
+  nearCtrl,
+  farCtrl,
   fTune.add(tuneState, 'k1', -0.6, 0.6, 0.01).name('径向畸变 k1').onChange(applyGuiToSelectedCam),
   fTune.add(tuneState, 'k2', -0.3, 0.3, 0.01).name('径向畸变 k2').onChange(applyGuiToSelectedCam),
   fTune.add(tuneState, 'brightness', -0.4, 0.4, 0.02).name('画面亮度').onChange(applyGuiToSelectedCam),
@@ -564,11 +842,23 @@ const tuneCtrls = [
 ];
 fTune.add(tuneState, 'exportJson').name('一键导出 park_cameras.json');
 
+function syncTuneRangesToScene() {
+  const box = new THREE.Box3().setFromObject(activeParkModel);
+  const size = box.isEmpty() ? new THREE.Vector3(40, 20, 40) : box.getSize(new THREE.Vector3());
+  const center = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+  const span = Math.max(size.x, size.y, size.z, 35);
+  const half = Math.max(40, Math.ceil(span * 1.2));
+  posXCtrl.min(Math.floor(center.x - half)).max(Math.ceil(center.x + half));
+  posZCtrl.min(Math.floor(center.z - half)).max(Math.ceil(center.z + half));
+  posYCtrl.min(0.2).max(Math.max(40, Math.ceil(box.max.y + span * 0.6)));
+  farCtrl.min(10).max(Math.max(200, Math.ceil(span * 3.0)));
+}
+
 function refreshTuneCameraOptions() {
   const ids = scheduler.logicalCameras.map((c) => c.id);
   if (!ids.length) return;
-  camSelectCtrl = camSelectCtrl.options(ids);
-  tuneState.selectedId = ids[0];
+  camSelectCtrl = camSelectCtrl.options(ids).onChange((id) => selectActiveCamera(id));
+  if (!ids.includes(tuneState.selectedId)) tuneState.selectedId = ids[0];
   camSelectCtrl.updateDisplay();
   loadSelectedCamToGui();
 }
@@ -584,6 +874,8 @@ function loadSelectedCamToGui() {
   tuneState.yawDeg = +THREE.MathUtils.radToDeg(e.y).toFixed(1);
   tuneState.rollDeg = +THREE.MathUtils.radToDeg(e.z).toFixed(1);
   tuneState.fovY = +(item.intrinsics.fovY || 45).toFixed(1);
+  tuneState.near = +(item.intrinsics.near || item.camera.near || 0.5).toFixed(2);
+  tuneState.far = +(item.intrinsics.far || item.camera.far || 60).toFixed(1);
   tuneState.k1 = item.distortion.k1 || 0;
   tuneState.k2 = item.distortion.k2 || 0;
   tuneState.brightness = item.colorAdjust.brightness ?? 0;
@@ -609,6 +901,8 @@ function applyGuiToSelectedCam() {
   item.intrinsics.fovY = tuneState.fovY;
   item.intrinsics.fx = fy;
   item.intrinsics.fy = fy;
+  item.intrinsics.near = tuneState.near;
+  item.intrinsics.far = tuneState.far;
   syncDepthCameraFromIntrinsics(item.camera, item.intrinsics);
 
   item.distortion.k1 = tuneState.k1;
@@ -659,7 +953,7 @@ function exportUpdatedParkJson() {
         id: item.id,
         name: item.name,
         type: item.type,
-        enabled: true,
+        enabled: item.enabled !== false,
         intrinsics: intrOut,
         distortion: distOut,
         colorAdjust: item.colorAdjust,
@@ -682,6 +976,18 @@ mountWebCalibratorModal({
   getSelectedCamera: () => scheduler.getCameraById(tuneState.selectedId) || scheduler.logicalCameras[0],
   getCaptureSource: (camId) => streamMgr.getCaptureSource(camId),
   getPoints3D: () => pointPicker.points,
+  onIntrinsicsResize(camItem, w, h) {
+    const sx = w / (camItem.intrinsics.width || w);
+    const sy = h / (camItem.intrinsics.height || h);
+    camItem.intrinsics.width = w;
+    camItem.intrinsics.height = h;
+    camItem.intrinsics.fx *= sx;
+    camItem.intrinsics.fy *= sy;
+    camItem.intrinsics.cx *= sx;
+    camItem.intrinsics.cy *= sy;
+    syncDepthCameraFromIntrinsics(camItem.camera, camItem.intrinsics);
+    bboxProjectors.get(camItem.id)?.setCalibration(camItem.intrinsics, camItem.distortion);
+  },
   onApplyCalibration(camItem, result) {
     camItem.camera.position.copy(result.position);
     camItem.camera.quaternion.copy(result.quaternion);
@@ -760,6 +1066,16 @@ function animate(now) {
   const elapsed = clock.getElapsedTime();
   frameCount++;
 
+  if (flyAnim) {
+    const t = Math.min(1, (now - flyAnim.startMs) / flyAnim.durationMs);
+    const e = 1 - Math.pow(1 - t, 3);
+    mainCamera.position.lerpVectors(flyAnim.fromPos, flyAnim.toPos, e);
+    controls.target.lerpVectors(flyAnim.fromTarget, flyAnim.toTarget, e);
+    mainCamera.fov = THREE.MathUtils.lerp(flyAnim.fromFov, flyAnim.toFov, e);
+    mainCamera.updateProjectionMatrix();
+    if (t >= 1) flyAnim = null;
+  }
+
   controls.update();
   streamMgr.update(elapsed, now);
   if (state.foregroundMode === 'billboard') {
@@ -781,9 +1097,10 @@ function animate(now) {
     projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
     updateStatusBar();
   }
-  colorMatcher.update(renderer, scheduler.slotMap, streamMgr);
+  colorMatcher.update(renderer, scheduler.slotMap, streamMgr, now);
   if (state.foregroundMode === 'freeview') {
     // 自由视点融合依赖槽位与相机一一对应，须在调度器刷新槽位之后执行
+    billboardMgr.syncMaskClock(now, streamMgr);
     let tracks;
     if (billboardMgr.hasExternalTracks) {
       // updateTracks 同时负责把 AI 掩膜视频时钟对齐到主 MP4，须先于 prepare 使用掩膜
@@ -816,6 +1133,9 @@ function animate(now) {
       ptzItem.helper.update();
       ptzItem.intrinsics = ptzUpdate.intrinsics;
       ptzItem.distortion = ptzUpdate.distortion;
+      if (frameCount % 12 === 0) {
+        scheduler.refreshCameraBounds(ptzItem);
+      }
       bboxProjectors.get(ptzItem.id)?.setCalibration(ptzUpdate.intrinsics, ptzUpdate.distortion);
       const slot = scheduler.getSlotIndexById(ptzItem.id);
       if (slot >= 0) {
@@ -856,6 +1176,22 @@ function animate(now) {
     alarmBanner.style.display = hasAlarm ? 'block' : 'none';
     if (hasAlarm) {
       alarmBanner.textContent = `电子围栏越界告警：目标 ID #${alarmIds.join(', #')} 闯入核心禁区！`;
+    }
+  }
+
+  if (pipPanel?.style.display === 'block' && pipCtx && frameCount % 4 === 0) {
+    const camId = streamCamSelect.value || tuneState.selectedId;
+    const src = streamMgr.getCaptureSource(camId);
+    if (src) {
+      pipCtx.drawImage(src, 0, 0, pipCanvas.width, pipCanvas.height);
+    }
+    const vid = streamMgr.getVideoElement(camId);
+    if (vid && Number.isFinite(vid.duration) && vid.duration > 0) {
+      if (pipSeek) pipSeek.value = ((vid.currentTime / vid.duration) * 100).toFixed(1);
+      if (pipTimeEl) pipTimeEl.textContent = `${vid.currentTime.toFixed(1)}/${vid.duration.toFixed(1)}s`;
+      if (pipPlayBtn) pipPlayBtn.textContent = vid.paused ? '播放' : '暂停';
+    } else if (pipTimeEl) {
+      pipTimeEl.textContent = '实时流';
     }
   }
 

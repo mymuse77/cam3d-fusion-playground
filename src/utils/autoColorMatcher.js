@@ -10,6 +10,8 @@ const GAIN_MAX = 1.6;
 const DARK_LIMIT = 0.02;
 const BRIGHT_LIMIT = 0.97;
 const SOLVER_ITERATIONS = 300;
+const REG_DAMPING = 0.2;
+const BG_ADAPT_RESAMPLE_MS = 10000;
 
 /**
  * 纯算法：由两两相机的对数颜色比求每路相机的线性 RGB 增益
@@ -56,7 +58,8 @@ export function solveColorGains(camIds, pairStats) {
             num += pair.weight * (l.get(other) + sign * pair.logRatio[ch]);
             den += pair.weight;
           }
-          l.set(id, num / den);
+          // 轻微零均值吉洪诺夫阻尼，防止弱重叠边缘把增益拉向极端
+          l.set(id, num / (den + REG_DAMPING));
         }
       }
       let mean = 0;
@@ -150,15 +153,17 @@ export class AutoColorMatcher {
    * @param {Array} slotCams 调度器当前激活槽位的相机条目（下标即槽位号）
    * @param {object} streamMgr 提供 getBackgroundTexture(camId)
    */
-  update(renderer, slotCams, streamMgr) {
+  update(renderer, slotCams, streamMgr, nowMs = typeof performance !== 'undefined' ? performance.now() : 0) {
     this._slotCams = slotCams;
     if (!this._enabled) return;
 
     const slots = slotCams.map((item) => ({ item, bg: streamMgr.getBackgroundTexture(item.id) }));
+    const adaptBucket = Math.floor(nowMs / BG_ADAPT_RESAMPLE_MS);
     const signature = slots
       .map(({ item, bg }) => {
         const ca = item.colorAdjust;
-        return `${item.id}:${bg ? 1 : 0}:${ca.brightness ?? 0},${ca.contrast ?? 1},${ca.saturation ?? 1}`;
+        const rev = bg?.image?._bgRevision ? `r${adaptBucket}` : 'r0';
+        return `${item.id}:${bg ? 1 : 0}:${rev}:${ca.brightness ?? 0},${ca.contrast ?? 1},${ca.saturation ?? 1}`;
       })
       .join('|');
     if (signature === this._signature) return;

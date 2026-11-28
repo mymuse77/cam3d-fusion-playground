@@ -1,8 +1,14 @@
 import * as THREE from 'three';
 import { MAX_CAMS } from './multiProjector.js';
 import { MultiCamTracker3D } from './multiCamTracker3D.js';
+import { AsyncPixelReader } from './asyncPixelReader.js';
 import { SCREEN_QUAD_VERT } from '../shaders/freeViewpointShaders.js';
-import { OCCUPANCY_FRAG, OCCUPANCY_SAMPLE_COUNT, OCCUPANCY_NO_GROUND } from '../shaders/occupancyShaders.js';
+import {
+  OCCUPANCY_FRAG,
+  OCCUPANCY_SAMPLE_COUNT,
+  OCCUPANCY_NO_GROUND,
+  MAX_OCCLUDERS
+} from '../shaders/occupancyShaders.js';
 
 const PASS_INTERVAL_MS = 100;
 // 两路相机交汇出的占据斑沿视线拉长，同一个人常出现 2~3 个相距 0.5~0.6 米的峰：定位用的 NMS 半径比算法默认值更大
@@ -131,9 +137,74 @@ export function extractOccupancyPeaks(data, cols, rows, opts) {
 }
 
 /**
+ * 纯算法：同帧贪心射线排他去幻影（Greedy Ray Explain-Away）
+ * 按多相机支持数与占据分从高到低确认真实目标；若后续弱峰的相机视线穿过前方已确认目标的躯干柱体，
+ * 扣除被遮挡相机后剩余独立支持相机数不足 2 路（且附近无成熟轨迹背书），则判定为多视线交叉幻影峰并剔除。
+ * @param {Array<{col:number, row:number, score:number, nCams:number, heightCount:number, area:number}>} peaks
+ * @param {Array<{x:number, y:number, z:number, canSee?:(wx:number, wy:number, wz:number)=>boolean}>} camViews
+ * @param {(col:number, row:number)=>{x:number, y:number, z:number}} cellToWorldFn
+ * @param {Array<{x:number, y:number, z:number, radius:number, height:number}>} [matureBlockers=[]]
+ */
+export function prunePhantomPeaks(peaks, camViews, cellToWorldFn, matureBlockers = []) {
+  if (!peaks.length || !camViews.length) return peaks;
+
+  const ordered = [...peaks].sort((a, b) => b.nCams * 0.35 + b.score - (a.nCams * 0.35 + a.score));
+  const blockers = matureBlockers.map((b) => ({ ...b }));
+  const kept = [];
+
+  for (const peak of ordered) {
+    const { x, y, z } = cellToWorldFn(peak.col, peak.row);
+    const height = THREE.MathUtils.clamp(
+      SAMPLE_BASE_HEIGHT + SAMPLE_STEP * (peak.heightCount - 1) + SAMPLE_STEP * 0.5,
+      0.3,
+      2.1
+    );
+    const radius =
+      peak.heightCount * SAMPLE_STEP >= 1.2
+        ? 0.32
+        : THREE.MathUtils.clamp(Math.sqrt(peak.area / Math.PI), 0.28, 0.9);
+    const midY = y + height * 0.5;
+
+    const nearMature = matureBlockers.some((m) => Math.hypot(m.x - x, m.z - z) < 0.7);
+    if (!nearMature && blockers.length > 0) {
+      let blockedCams = 0;
+      for (const cam of camViews) {
+        if (cam.canSee && !cam.canSee(x, midY, z)) continue;
+        const dx = x - cam.x;
+        const dz = z - cam.z;
+        const len2 = dx * dx + dz * dz;
+        if (len2 < 1e-6) continue;
+        const len = Math.sqrt(len2);
+
+        let rayBlocked = false;
+        for (const b of blockers) {
+          const s = ((b.x - cam.x) * dx + (b.z - cam.z) * dz) / len2;
+          if (s <= 0.02) continue;
+          const behindDist = (1 - s) * len;
+          if (behindDist <= Math.max(b.radius + 0.55, 0.85)) continue;
+          const gap = Math.hypot(cam.x + dx * s - b.x, cam.z + dz * s - b.z);
+          if (gap > b.radius + 0.14) continue;
+          const yAt = cam.y + (midY - cam.y) * s;
+          if (yAt < b.y - 0.05 || yAt > b.y + b.height + 0.1) continue;
+          rayBlocked = true;
+          break;
+        }
+        if (rayBlocked) blockedCams++;
+      }
+      if (blockedCams > 0 && peak.nCams - blockedCams < 2) {
+        continue;
+      }
+    }
+
+    kept.push(peak);
+    blockers.push({ x, y, z, radius, height });
+  }
+  return kept;
+}
+
+/**
  * 在线多视角占据度定位：每 100 ms 在地面网格上渲染一遍"各相机前景支持度的一票否决占据图"，
- * 提取峰值作为人的落脚点观测，再经卡尔曼 + 匈牙利跟踪赋予稳定 ID。
- * 不依赖单路相机的检测框，因此重叠区的同一个人只会产生一个峰，且单路视线上的重影被其他相机否决。
+ * 经 WebGL2 PBO 异步无阻塞读回、射线排他去幻影后提取落脚点观测，再经卡尔曼 + 匈牙利跟踪赋予稳定 ID。
  */
 export class OccupancyLocator {
   /**
@@ -142,12 +213,19 @@ export class OccupancyLocator {
    */
   constructor(groundGrid, matteUniforms) {
     this._grid = groundGrid;
+    this._matteUniforms = matteUniforms;
     this._liveOn = matteUniforms.uLiveOn;
+    this._occluderVecs = Array.from({ length: MAX_OCCLUDERS }, () => new THREE.Vector4());
+    this._occluderHeights = new Array(MAX_OCCLUDERS).fill(0);
     this._material = new THREE.ShaderMaterial({
       vertexShader: SCREEN_QUAD_VERT,
       fragmentShader: OCCUPANCY_FRAG,
       uniforms: {
+        uProjCamPos: { value: Array.from({ length: MAX_CAMS }, () => new THREE.Vector3()) },
         ...matteUniforms,
+        uOccluders: { value: this._occluderVecs },
+        uOccluderHeights: { value: this._occluderHeights },
+        uOccluderCount: { value: 0 },
         uHeightTex: { value: null },
         uGridOrigin: { value: groundGrid.origin },
         uGridSize: { value: groundGrid.size }
@@ -163,6 +241,7 @@ export class OccupancyLocator {
 
     this._target = null;
     this._pixels = null;
+    this._asyncReader = new AsyncPixelReader();
     this._gridStamp = null;
     this._tracker = new MultiCamTracker3D({ personThreshold: 0.9, maxAgeMs: 600 });
     this._lastPassMs = -Infinity;
@@ -170,6 +249,7 @@ export class OccupancyLocator {
     this._infoOfTrack = new Map(); // 全局 id -> 最近一次匹配到的观测信息 { height, width, claimsPixels }
     this._smoothed = new Map(); // 全局 id -> { height, width }
     this._tracks = [];
+    this._tmpView = new THREE.Vector4();
 
     /** 最近一次通道结果，仅供调试输出 */
     this.lastPeaks = [];
@@ -178,6 +258,7 @@ export class OccupancyLocator {
 
   clear() {
     this._tracker = new MultiCamTracker3D({ personThreshold: 0.9, maxAgeMs: 600 });
+    this._asyncReader.dispose();
     this._lastPassMs = -Infinity;
     this._infoOfTrack.clear();
     this._smoothed.clear();
@@ -190,6 +271,7 @@ export class OccupancyLocator {
     const g = this._grid;
     if (this._target && this._target.width === g.cols && this._target.height === g.rows && this._gridStamp === g.heightTexture) return;
     this._target?.dispose();
+    this._asyncReader.dispose();
     this._target = new THREE.WebGLRenderTarget(g.cols, g.rows, {
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
@@ -201,18 +283,87 @@ export class OccupancyLocator {
     this._material.uniforms.uHeightTex.value = g.heightTexture;
   }
 
-  _runPass(renderer) {
+  _collectMatureBlockers() {
+    const list = [];
+    for (const track of this._tracker.tracks.values()) {
+      if (track.hits < MATURE_HITS) continue;
+      const info = this._smoothed.get(track.globalId) || this._infoOfTrack.get(track.globalId);
+      if (!info || !info.claimsPixels) continue;
+      list.push({
+        x: track.x,
+        y: track.y,
+        z: track.z,
+        radius: THREE.MathUtils.clamp(info.width * 0.5, 0.28, 0.95),
+        height: info.height
+      });
+      if (list.length >= MAX_OCCLUDERS) break;
+    }
+    return list;
+  }
+
+  _uploadOccluders(blockers) {
+    for (let i = 0; i < blockers.length; i++) {
+      const b = blockers[i];
+      this._occluderVecs[i].set(b.x, b.y, b.z, b.radius);
+      this._occluderHeights[i] = b.height;
+    }
+    this._material.uniforms.uOccluderCount.value = blockers.length;
+  }
+
+  _buildActiveCamViews() {
+    const u = this._material.uniforms;
+    const activeCount = u.uActiveCams?.value ?? 0;
+    const liveOn = u.uLiveOn?.value ?? [];
+    const camPositions = u.uProjCamPos?.value ?? [];
+    const viewMats = u.uProjViewMatrix?.value ?? [];
+    const intrs = u.uIntrinsics?.value ?? [];
+    const dists = u.uDistortion?.value ?? [];
+    const views = [];
+
+    for (let i = 0; i < activeCount && i < MAX_CAMS; i++) {
+      if ((liveOn[i] ?? 0) < 0.5) continue;
+      const pos = camPositions[i];
+      const vm = viewMats[i];
+      const intr = intrs[i];
+      const dist = dists[i];
+      if (!pos || !vm || !intr || !dist) continue;
+
+      views.push({
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        canSee: (wx, wy, wz) => {
+          this._tmpView.set(wx, wy, wz, 1.0).applyMatrix4(vm);
+          if (this._tmpView.z >= -0.05) return false;
+          const xn = this._tmpView.x / -this._tmpView.z;
+          const yn = this._tmpView.y / this._tmpView.z;
+          const r2 = xn * xn + yn * yn;
+          if (r2 > 2.5) return false;
+          const radial = 1 + dist.x * r2 + dist.y * r2 * r2;
+          const xDist = xn * radial + 2 * dist.z * xn * yn + dist.w * (r2 + 2 * xn * xn);
+          const yDist = yn * radial + dist.z * (r2 + 2 * yn * yn) + 2 * dist.w * xn * yn;
+          const uCoord = xDist * intr.x + intr.z;
+          const vCoord = 1 - (yDist * intr.y + intr.w);
+          return uCoord > 0 && uCoord < 1 && vCoord > 0 && vCoord < 1;
+        }
+      });
+    }
+    return views;
+  }
+
+  _kickPass(renderer, nowMs, matureBlockers) {
     this._syncTarget();
+    this._uploadOccluders(matureBlockers);
     const g = this._grid;
     const prevTarget = renderer.getRenderTarget();
     const prevAutoClear = renderer.autoClear;
     renderer.autoClear = true;
     renderer.setRenderTarget(this._target);
     renderer.render(this._quadScene, this._quadCam);
-    renderer.readRenderTargetPixels(this._target, 0, 0, g.cols, g.rows, this._pixels);
+    const mode = this._asyncReader.beginRead(renderer, this._target, g.cols, g.rows, this._pixels, nowMs);
     renderer.setRenderTarget(prevTarget);
     renderer.autoClear = prevAutoClear;
-    return extractOccupancyPeaks(this._pixels, g.cols, g.rows, { cellSize: g.cellSize, nmsRadius: PEAK_NMS_RADIUS });
+    return mode;
   }
 
   /**
@@ -262,31 +413,56 @@ export class OccupancyLocator {
     }
   }
 
-  /**
-   * @param {THREE.WebGLRenderer} renderer
-   * @param {number} nowMs
-   * @param {() => Array} getFootObservations 单目落脚点观测（仅在本次真正执行占据度通道时调用）
-   * @returns {Array} 三维目标轨迹 [{id, cls, x, y, z, height, width, hits, exactTrack, claimsPixels}]
-   */
-  update(renderer, nowMs, getFootObservations) {
-    if (nowMs - this._lastPassMs < PASS_INTERVAL_MS) return this._tracks;
-    this._lastPassMs = nowMs;
-
+  _consumePixels(passMs, passRan, matureBlockers, getFootObservations) {
     const g = this._grid;
-    const anyLive = this._liveOn.value.some((v) => v > 0.5);
-    const passRan = g.ensure(renderer) && anyLive;
-    const peaks = passRan ? this._suppressBigObjectPeaks(this._runPass(renderer)) : [];
+    let peaks = [];
+    if (passRan && this._pixels) {
+      const rawPeaks = extractOccupancyPeaks(this._pixels, g.cols, g.rows, {
+        cellSize: g.cellSize,
+        nmsRadius: PEAK_NMS_RADIUS
+      });
+      const suppressed = this._suppressBigObjectPeaks(rawPeaks);
+      peaks = prunePhantomPeaks(
+        suppressed,
+        this._buildActiveCamViews(),
+        (col, row) => {
+          const { x, z } = g.cellToWorld(col, row);
+          return { x, y: g.sampleHeight(col, row), z };
+        },
+        matureBlockers
+      );
+    }
     this.lastPeaks = peaks;
 
+    const allFootObs = passRan ? getFootObservations() : [];
     const observations = [];
     const infoByKey = new Map();
+
     for (const peak of peaks) {
       if (peak.nCams < 2) continue;
       if (peak.area < MIN_PEAK_AREA || (peak.heightCount < MIN_PEAK_HEIGHT_COUNT && peak.area < LOW_PEAK_MIN_AREA)) continue;
       const { x, z } = g.cellToWorld(peak.col, peak.row);
       const y = g.sampleHeight(peak.col, peak.row);
+
+      // 聚合邻近单目检测框的颜色外观特征，增强双人交叉时的匈牙利指派区分度
+      let appearance = null;
+      let appCount = 0;
+      for (const fo of allFootObs) {
+        if (!fo.appearance || Math.hypot(fo.x - x, fo.z - z) > 0.95) continue;
+        if (!appearance) {
+          appearance = [...fo.appearance];
+          appCount = 1;
+        } else {
+          for (let k = 0; k < appearance.length; k++) appearance[k] += fo.appearance[k];
+          appCount++;
+        }
+      }
+      if (appearance && appCount > 1) {
+        for (let k = 0; k < appearance.length; k++) appearance[k] /= appCount;
+      }
+
       const localTrackId = this._obsCounter++;
-      observations.push({ camId: 'occ', localTrackId, cls: 'target', x, y, z, distToCam: 1 });
+      observations.push({ camId: 'occ', localTrackId, cls: 'target', x, y, z, distToCam: 1, appearance });
       infoByKey.set(`occ:${localTrackId}`, {
         height: THREE.MathUtils.clamp(
           SAMPLE_BASE_HEIGHT + SAMPLE_STEP * (peak.heightCount - 1) + SAMPLE_STEP * 0.5,
@@ -305,7 +481,7 @@ export class OccupancyLocator {
 
     this.lastFootObservations = [];
     if (passRan) {
-      for (const obs of getFootObservations()) {
+      for (const obs of allFootObs) {
         if (!this._isSingleCamCell(obs.x, obs.z)) continue;
         const localTrackId = this._obsCounter++;
         observations.push({
@@ -315,14 +491,15 @@ export class OccupancyLocator {
           x: obs.x,
           y: obs.y,
           z: obs.z,
-          distToCam: obs.distToCam
+          distToCam: obs.distToCam,
+          appearance: obs.appearance || null
         });
         infoByKey.set(`${obs.camId}:${localTrackId}`, { height: obs.height, width: obs.width, claimsPixels: false });
         this.lastFootObservations.push(obs);
       }
     }
 
-    const snapshots = this._tracker.update(observations, nowMs);
+    const snapshots = this._tracker.update(observations, passMs);
     const newInfo = new Map();
     for (const [key, info] of infoByKey) {
       const gid = this._tracker.localToGlobal.get(key);
@@ -338,7 +515,7 @@ export class OccupancyLocator {
 
     this._tracks = [];
     for (const snap of snapshots) {
-      if (nowMs - snap.lastSeen > TRACK_VISIBLE_MS) continue;
+      if (passMs - snap.lastSeen > TRACK_VISIBLE_MS) continue;
       const info = this._infoOfTrack.get(snap.globalId);
       if (!info) continue;
 
@@ -361,10 +538,45 @@ export class OccupancyLocator {
         claimsPixels: info.claimsPixels
       });
     }
+  }
+
+  /**
+   * @param {THREE.WebGLRenderer} renderer
+   * @param {number} nowMs
+   * @param {() => Array} getFootObservations 单目落脚点观测（仅在回读完成实际消费通道数据时调用）
+   * @returns {Array} 三维目标轨迹 [{id, cls, x, y, z, height, width, hits, exactTrack, claimsPixels}]
+   */
+  update(renderer, nowMs, getFootObservations) {
+    const g = this._grid;
+    const anyLive = this._liveOn.value.some((v) => v > 0.5);
+    const gridReady = g.ensure(renderer) && anyLive;
+
+    // 1. 先非阻塞回收上一轮异步 PBO 已完成的像素数据（0ms GPU Stall）
+    if (gridReady && this._pixels) {
+      const polled = this._asyncReader.poll(renderer, this._pixels);
+      if (polled.ready) {
+        this._consumePixels(polled.timestampMs || nowMs, true, this._collectMatureBlockers(), getFootObservations);
+      }
+    }
+
+    // 2. 满足节流周期且无在途异步任务时，发起新一轮 GPU 占据度渲染
+    if (nowMs - this._lastPassMs >= PASS_INTERVAL_MS && !this._asyncReader.hasPending) {
+      this._lastPassMs = nowMs;
+      if (!gridReady) {
+        this._consumePixels(nowMs, false, [], getFootObservations);
+      } else {
+        const matureBlockers = this._collectMatureBlockers();
+        const mode = this._kickPass(renderer, nowMs, matureBlockers);
+        if (mode === 'sync') {
+          this._consumePixels(nowMs, true, matureBlockers, getFootObservations);
+        }
+      }
+    }
     return this._tracks;
   }
 
   dispose() {
+    this._asyncReader.dispose();
     this._target?.dispose();
     this._material.dispose();
     this._quad.geometry.dispose();

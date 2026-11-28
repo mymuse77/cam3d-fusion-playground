@@ -1,7 +1,20 @@
 import * as THREE from 'three';
+import { computeClockSyncAction } from './videoStreamManager.js';
 
-const DET_W = 160;
-const DET_H = 90;
+const DET_W = 240;
+const DET_H = 135;
+
+/**
+ * 纯算法：自适应死区平滑滤波（Adaptive Deadband Smoothing）
+ * 微小量化抖动（<= deadband）施加强平滑压制闪烁；真实快速移动自动提升响应避免拖尾。
+ */
+export function smoothValueAdaptive(prev, target, deadband, slowAlpha = 0.14, fastAlpha = 0.5) {
+  const delta = Math.abs(target - prev);
+  if (delta <= 1e-6) return prev;
+  const t = THREE.MathUtils.clamp((delta - deadband * 0.5) / Math.max(deadband * 2.0, 1e-5), 0, 1);
+  const alpha = slowAlpha + (fastAlpha - slowAlpha) * t * t * (3 - 2 * t);
+  return prev + (target - prev) * alpha;
+}
 
 /**
  * 估算当前帧相对静态背景的全局曝光增益比（抵消室外云层/自动曝光漂移引起的背景误检与边框残留）
@@ -23,15 +36,47 @@ export function estimateExposureGain(vidData, bgData) {
 }
 
 /**
+ * 纯算法：计算离线 AI 分割掩膜图集的每路相机瓦片区域 (OpenGL V 轴自底向上: [ox, oy, sx, sy])
+ * 支持 2x1 / 2x2 / 2x3 等任意行列拼合网格
+ * @param {string[]} camOrder
+ * @param {[number, number]} [grid]
+ * @returns {Map<string, [number, number, number, number]>}
+ */
+export function computeMaskAtlasTiles(camOrder, grid) {
+  const tiles = new Map();
+  if (!Array.isArray(camOrder) || !camOrder.length) return tiles;
+  const cols = grid?.[0] || 2;
+  const rows = grid?.[1] || Math.max(1, Math.ceil(camOrder.length / cols));
+  camOrder.forEach((cid, idx) => {
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const ox = col / cols;
+    const oy = (rows - 1 - row) / rows;
+    tiles.set(cid, [ox, oy, 1 / cols, 1 / rows]);
+  });
+  return tiles;
+}
+
+/**
  * 纯算法函数：从缩小后的实时视频帧与静态背景帧 RGBA 像素数组中提取前景目标 2D 检测框
- * 包含曝光漂移自适应补偿、Cucchiara 亮度-色度阴影抑制与上下邻近部位合并（如身体+安全帽）
+ * 支持可选 AI 语义掩膜融合（消除穿灰衣/黑鞋与地面同色时的断腿或漏检），
+ * 并包含曝光漂移自适应补偿、Cucchiara 亮度-色度阴影抑制与上下邻近部位合并
  * @returns {Array<[number, number, number, number]>} 原分辨率下的 [u1, v1, u2, v2] 数组
  */
-export function extractForegroundBlobsFromRgba(vidData, bgData, w, h, fullW, fullH, diffThresh = 30) {
+export function extractForegroundBlobsFromRgba(vidData, bgData, w, h, fullW, fullH, diffThresh = 30, maskData = null) {
   const mask = new Uint8Array(w * h);
   const gain = estimateExposureGain(vidData, bgData);
 
   for (let i = 0, p = 0; i < mask.length; i++, p += 4) {
+    if (maskData) {
+      const aiVal = maskData[p + 1];
+      if (aiVal >= 110) {
+        mask[i] = 1;
+        continue;
+      }
+      if (aiVal < 40) continue;
+    }
+
     const r = vidData[p];
     const g = vidData[p + 1];
     const b = vidData[p + 2];
@@ -144,6 +189,48 @@ export function extractForegroundBlobsFromRgba(vidData, bgData, w, h, fullW, ful
     ]);
 }
 
+/**
+ * 提取检测框内部躯干上、下半区的归一化颜色外观特征（6 维：上 RGB + 下 RGB），供跨镜 ReID 亲和度匹配
+ */
+export function sampleBoxAppearance(vidData, w, h, bbox, fullW, fullH) {
+  const [u1, v1, u2, v2] = bbox;
+  const x1 = Math.max(0, Math.floor((u1 / fullW) * w));
+  const x2 = Math.min(w - 1, Math.ceil((u2 / fullW) * w));
+  const y1 = Math.max(0, Math.floor((v1 / fullH) * h));
+  const y2 = Math.min(h - 1, Math.ceil((v2 / fullH) * h));
+  const bw = x2 - x1 + 1;
+  const bh = y2 - y1 + 1;
+  if (bw < 2 || bh < 2) return null;
+
+  // 聚焦水平中心 50% 躯干带，避开背景边缘像素污染
+  const ix1 = x1 + Math.floor(bw * 0.25);
+  const ix2 = Math.max(ix1, x2 - Math.floor(bw * 0.25));
+  const midY = y1 + Math.floor(bh * 0.52);
+
+  let ur = 0, ug = 0, ub = 0, un = 0;
+  let lr = 0, lg = 0, lb = 0, ln = 0;
+  for (let y = y1; y <= y2; y++) {
+    for (let x = ix1; x <= ix2; x++) {
+      const p = (y * w + x) * 4;
+      if (y <= midY) {
+        ur += vidData[p];
+        ug += vidData[p + 1];
+        ub += vidData[p + 2];
+        un++;
+      } else {
+        lr += vidData[p];
+        lg += vidData[p + 1];
+        lb += vidData[p + 2];
+        ln++;
+      }
+    }
+  }
+  if (un === 0 && ln === 0) return null;
+  if (un === 0) { ur = lr; ug = lg; ub = lb; un = ln; }
+  if (ln === 0) { lr = ur; lg = ug; lb = ub; ln = un; }
+  return [ur / un / 255, ug / un / 255, ub / un / 255, lr / ln / 255, lg / ln / 255, lb / ln / 255];
+}
+
 const BILLBOARD_VERT = `
   varying vec2 vUv;
   void main() {
@@ -159,10 +246,12 @@ const BILLBOARD_FRAG = `
   uniform vec4 uCropRect;        // (uMin, vMinGL, uMax, vMaxGL)
   uniform vec4 uMaskTile;        // (offsetX, offsetY, scaleX, scaleY) in 2x3 AI mask atlas
   uniform vec4 uCamColorAdjust;  // (brightness, contrast, saturation, 0)
+  uniform vec2 uVideoTexel;      // (1/videoW, 1/videoH) 像素步长，用于空间抗锯齿
   uniform float uExposureGain;
   uniform float uKeyThreshold;
   uniform float uHasExactTrack;
   uniform float uHasMaskAtlas;
+  uniform float uFadeOpacity;    // 淡入/淡出透明度包络，消除瞬现/瞬隐闪动
   varying vec2 vUv;
 
   vec3 applyColorAdjustSrgb(vec3 srgbCol, vec4 adj) {
@@ -173,7 +262,7 @@ const BILLBOARD_FRAG = `
     return clamp(srgbCol, 0.0, 1.0);
   }
 
-  // 计算单个采样点的原始前景置信度（精确区分深黑实体与地面半透明投影暗影）
+  // 连续软化前景置信度：用 smoothstep 替代所有二值阴影分支，彻底消除压缩噪点引起的 30Hz 闪烁与狗啃锯齿
   float evalFgConfidence(vec2 uv, vec2 localUv) {
     vec3 fg = texture2D(uCamVideoTex, uv).rgb;
     vec3 rawBg = texture2D(uCamBgTex, uv).rgb;
@@ -184,64 +273,84 @@ const BILLBOARD_FRAG = `
     float lumBg = dot(bg, vec3(0.299, 0.587, 0.114));
     float chromaDiff = abs((fg.r - lumFg) - (bg.r - lumBg)) + abs((fg.b - lumFg) - (bg.b - lumBg));
 
-    // 地面投影暗影仅存在于脚底附近 (localUv.y < 0.30)、亮度位于背景 52%~93% 且无色度变化
-    bool isCastShadow =
-      (localUv.y < 0.30) &&
-      (lumFg < lumBg * 0.93) &&
-      (lumFg > lumBg * 0.52) &&
-      (chromaDiff < 0.045);
+    // 连续软暗影概率（脚底附近 + 无色度变化 + 亮度位于背景 54%~94% 之间；深黑鞋裤不误杀）
+    float lowY = 1.0 - smoothstep(0.20, 0.34, localUv.y);
+    float lowChroma = 1.0 - smoothstep(0.032, 0.062, chromaDiff);
+    float ratio = lumFg / max(lumBg, 0.02);
+    float inShadowBand = smoothstep(0.54, 0.64, ratio) * (1.0 - smoothstep(0.89, 0.96, ratio));
+    float shadowKeep = 1.0 - lowY * lowChroma * inShadowBand;
 
-    if (isCastShadow) return 0.0;
-
-    // 当具备精确全身 3D 检测框时，对躯干中轴区降低抠像门槛，确保同色系灰衣/深色机械关节 100% 完整不破洞
+    // 当具备精确全身 3D 检测框时，对躯干中轴区降低抠像门槛，确保同色系灰衣/深色机械关节完整不破洞
     vec2 spineDist = (localUv - vec2(0.5, 0.52)) / vec2(0.26, 0.42);
     float inSpine = (uHasExactTrack > 0.5) ? (1.0 - smoothstep(0.65, 1.15, length(spineDist))) : 0.0;
     float effThresh = mix(uKeyThreshold * 0.85, uKeyThreshold * 0.48, inSpine);
-    return smoothstep(effThresh, effThresh + 0.05, maxDiff);
+    float conf = smoothstep(effThresh, effThresh + 0.065, maxDiff);
+    return conf * shadowKeep;
+  }
+
+  // 合并差分与 AI 语义掩膜：AI 掩膜确认的人体区直接 100% 实心保底，外圈用背景差分柔边
+  float evalCombinedAlpha(vec2 uv, vec2 localUv) {
+    float c = evalFgConfidence(uv, localUv);
+    if (uHasMaskAtlas > 0.5) {
+      vec2 atlasUV = uMaskTile.xy + uv * uMaskTile.zw;
+      float aiMask = texture2D(uMaskAtlasTex, atlasUV).g;
+      float aiSolid = smoothstep(0.28, 0.58, aiMask);
+      float outerGate = smoothstep(0.12, 0.45, aiMask);
+      return max(aiSolid, outerGate * c * 0.85);
+    }
+    return c;
   }
 
   void main() {
     vec2 camUV = mix(uCropRect.xy, uCropRect.zw, vUv);
     vec2 cropSpan = max(uCropRect.zw - uCropRect.xy, vec2(1e-4));
 
-    // WebGL2 下 VideoTexture 始终以原始 sRGB 上传
     vec3 fgSrgb = texture2D(uCamVideoTex, camUV).rgb;
-    float centerAlpha = evalFgConfidence(camUV, vUv);
+    vec3 rawBg = texture2D(uCamBgTex, camUV).rgb;
+    vec3 bgSrgb = clamp(pow(max(rawBg, vec3(0.0)), vec3(1.0 / 2.2)) * uExposureGain, 0.0, 1.0);
 
-    // 精细小半径十字桥接填洞：仅补全躯干内部像素级小洞，严格保持原视频中的真实人体轮廓
-    vec2 stepS = cropSpan * vec2(0.025, 0.020);
-    vec2 stepL = cropSpan * vec2(0.055, 0.045);
+    // 1. 1-texel 3x3 高斯抗锯齿采样（平滑视频像素阶梯锯齿并压制单像素噪点）
+    vec2 tx = max(uVideoTexel, cropSpan * 0.008);
+    vec2 txUv = tx / cropSpan;
 
-    float aL1 = evalFgConfidence(clamp(camUV - vec2(stepS.x, 0.0), uCropRect.xy, uCropRect.zw), vUv - vec2(0.025, 0.0));
-    float aR1 = evalFgConfidence(clamp(camUV + vec2(stepS.x, 0.0), uCropRect.xy, uCropRect.zw), vUv + vec2(0.025, 0.0));
-    float aD1 = evalFgConfidence(clamp(camUV - vec2(0.0, stepS.y), uCropRect.xy, uCropRect.zw), vUv - vec2(0.0, 0.020));
-    float aU1 = evalFgConfidence(clamp(camUV + vec2(0.0, stepS.y), uCropRect.xy, uCropRect.zw), vUv + vec2(0.0, 0.020));
+    float aC  = evalCombinedAlpha(camUV, vUv);
+    float aL  = evalCombinedAlpha(clamp(camUV - vec2(tx.x, 0.0), uCropRect.xy, uCropRect.zw), vUv - vec2(txUv.x, 0.0));
+    float aR  = evalCombinedAlpha(clamp(camUV + vec2(tx.x, 0.0), uCropRect.xy, uCropRect.zw), vUv + vec2(txUv.x, 0.0));
+    float aD  = evalCombinedAlpha(clamp(camUV - vec2(0.0, tx.y), uCropRect.xy, uCropRect.zw), vUv - vec2(0.0, txUv.y));
+    float aU  = evalCombinedAlpha(clamp(camUV + vec2(0.0, tx.y), uCropRect.xy, uCropRect.zw), vUv + vec2(0.0, txUv.y));
+    float aLD = evalCombinedAlpha(clamp(camUV + vec2(-tx.x, -tx.y), uCropRect.xy, uCropRect.zw), vUv + vec2(-txUv.x, -txUv.y));
+    float aRD = evalCombinedAlpha(clamp(camUV + vec2( tx.x, -tx.y), uCropRect.xy, uCropRect.zw), vUv + vec2( txUv.x, -txUv.y));
+    float aLU = evalCombinedAlpha(clamp(camUV + vec2(-tx.x,  tx.y), uCropRect.xy, uCropRect.zw), vUv + vec2(-txUv.x,  txUv.y));
+    float aRU = evalCombinedAlpha(clamp(camUV + vec2( tx.x,  tx.y), uCropRect.xy, uCropRect.zw), vUv + vec2( txUv.x,  txUv.y));
 
-    float aL2 = evalFgConfidence(clamp(camUV - vec2(stepL.x, 0.0), uCropRect.xy, uCropRect.zw), vUv - vec2(0.055, 0.0));
-    float aR2 = evalFgConfidence(clamp(camUV + vec2(stepL.x, 0.0), uCropRect.xy, uCropRect.zw), vUv + vec2(0.055, 0.0));
-    float aD2 = evalFgConfidence(clamp(camUV - vec2(0.0, stepL.y), uCropRect.xy, uCropRect.zw), vUv - vec2(0.0, 0.045));
-    float aU2 = evalFgConfidence(clamp(camUV + vec2(0.0, stepL.y), uCropRect.xy, uCropRect.zw), vUv + vec2(0.0, 0.045));
+    float smoothAlpha = (aC * 4.0 + (aL + aR + aD + aU) * 2.0 + (aLD + aRD + aLU + aRU)) / 16.0;
 
-    float horizBridge = smoothstep(0.42, 0.85, max(min(aL1, aR1), min(max(aL1, aL2), max(aR1, aR2))));
-    float vertBridge = smoothstep(0.42, 0.85, max(min(aD1, aU1), min(max(aD1, aD2), max(aU1, aU2))));
-    float holeFill = max(horizBridge, vertBridge);
+    // 2. 躯干内部桥接填洞（只补内部夹心小洞，绝不外扩破坏高斯抗锯齿轮廓）
+    vec2 stepB = max(tx * 2.2, cropSpan * vec2(0.032, 0.026));
+    vec2 stepBUv = stepB / cropSpan;
+    float bL = evalCombinedAlpha(clamp(camUV - vec2(stepB.x, 0.0), uCropRect.xy, uCropRect.zw), vUv - vec2(stepBUv.x, 0.0));
+    float bR = evalCombinedAlpha(clamp(camUV + vec2(stepB.x, 0.0), uCropRect.xy, uCropRect.zw), vUv + vec2(stepBUv.x, 0.0));
+    float bD = evalCombinedAlpha(clamp(camUV - vec2(0.0, stepB.y), uCropRect.xy, uCropRect.zw), vUv - vec2(0.0, stepBUv.y));
+    float bU = evalCombinedAlpha(clamp(camUV + vec2(0.0, stepB.y), uCropRect.xy, uCropRect.zw), vUv + vec2(0.0, stepBUv.y));
 
-    // 保留锐利真实的原轮廓边缘，仅内部实心补洞；若存在离线 AI 分割掩膜图集则优先按语义掩膜实现绿幕级完整抠像
-    float diffAlpha = max(centerAlpha, holeFill);
-    float alpha = diffAlpha;
-    if (uHasMaskAtlas > 0.5) {
-      vec2 atlasUV = uMaskTile.xy + camUV * uMaskTile.zw;
-      float aiMask = texture2D(uMaskAtlasTex, atlasUV).g;
-      // AI 语义分割完整保留灰衣/黑机器人躯干，外侧与高置信度背景差分融合防帧间半帧延迟切边
-      alpha = smoothstep(0.28, 0.68, max(aiMask, diffAlpha * 0.88));
-    }
+    float holeFill = smoothstep(0.45, 0.85, max(min(max(aL, bL), max(aR, bR)), min(max(aD, bD), max(aU, bU))));
+    float alpha = max(smoothAlpha, holeFill);
+
+    // 3. 柔和轮廓羽化 + 裁切边框淡出（确保 AI 掩膜核心区不发虚半透明）
+    alpha = smoothstep(0.10, 0.62, alpha);
     vec2 edge = min(vUv, 1.0 - vUv);
-    alpha *= smoothstep(0.0, 0.025, min(edge.x, edge.y));
-    if (alpha < 0.26) discard;
+    alpha *= smoothstep(0.0, 0.035, min(edge.x, edge.y));
+    alpha *= uFadeOpacity;
+    if (alpha < 0.02) discard;
 
-    vec3 adjustedSrgb = applyColorAdjustSrgb(fgSrgb, uCamColorAdjust);
+    // 4. 轮廓边缘去背景溢色（Decontamination）：消除半透明边缘混入灰白地面/墙面造成的毛刺白边
+    float fringe = smoothstep(0.05, 0.45, alpha) * (1.0 - smoothstep(0.55, 0.92, alpha));
+    vec3 decontamSrgb = clamp((fgSrgb - bgSrgb * (1.0 - alpha)) / max(alpha, 0.35), 0.0, 1.0);
+    vec3 cleanSrgb = mix(fgSrgb, decontamSrgb, fringe * 0.55);
+
+    vec3 adjustedSrgb = applyColorAdjustSrgb(cleanSrgb, uCamColorAdjust);
     vec3 finalLinear = pow(adjustedSrgb, vec3(2.2));
-    gl_FragColor = vec4(finalLinear, clamp(alpha * 1.1, 0.0, 1.0));
+    gl_FragColor = vec4(finalLinear, alpha);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
@@ -266,9 +375,11 @@ export class VideoBillboardManager {
     this._tracks = [];
     this._externalTracks = null;
     this._extCamChoice = new Map(); // objId -> { camId, lastSwitchMs }
+    this._extSmooth = new Map(); // objId -> { rollZ, width, crop, camId, firstSeenMs }
     this._maskVideo = null;
     this._maskTexture = null;
     this._maskCamTiles = new Map(); // camId -> [ox, oy, sx, sy]
+    this._lastMaskSyncMs = 0;
     this._emptyMaskTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
     this._emptyMaskTex.needsUpdate = true;
     this._bgCache = new Map(); // camId -> { sourceEl, rgba }
@@ -287,6 +398,10 @@ export class VideoBillboardManager {
       this._detCanvas.width = DET_W;
       this._detCanvas.height = DET_H;
       this._detCtx = this._detCanvas.getContext('2d', { willReadFrequently: true });
+      this._maskDetCanvas = document.createElement('canvas');
+      this._maskDetCanvas.width = DET_W;
+      this._maskDetCanvas.height = DET_H;
+      this._maskDetCtx = this._maskDetCanvas.getContext('2d', { willReadFrequently: true });
     }
   }
 
@@ -301,13 +416,14 @@ export class VideoBillboardManager {
   setExternalTracks(tracksData) {
     this._externalTracks = tracksData;
     this._extCamChoice.clear();
+    this._extSmooth.clear();
     this._tracks = [];
   }
 
   /**
-   * 绑定 2x3 拼合的离线 AI 实例分割掩膜视频 (如 YOLOv11-seg 生成的 masks_w16.mp4)
+   * 绑定拼合的离线 AI 实例分割掩膜视频 (如 2x3 / 2x2 / 2x1 掩膜流)
    */
-  setMaskAtlas(url, camOrder = ['camera', 'camera_01', 'camera_02', 'camera_03', 'camera_05', 'camera_06']) {
+  setMaskAtlas(url, camOrder = ['camera', 'camera_01', 'camera_02', 'camera_03', 'camera_05', 'camera_06'], grid = null) {
     this._disposeMaskAtlas();
     if (!url || typeof document === 'undefined') return;
 
@@ -327,17 +443,7 @@ export class VideoBillboardManager {
 
     this._maskVideo = vid;
     this._maskTexture = tex;
-    this._maskCamTiles.clear();
-    // 2 列 x 3 行网格 (col=0..1, row=0..2 从顶到底；OpenGL V 轴自底向上，因此顶行 row=0 对应 oy = 2/3)
-    const cols = 2;
-    const rows = 3;
-    camOrder.forEach((cid, idx) => {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      const ox = col / cols;
-      const oy = (rows - 1 - row) / rows;
-      this._maskCamTiles.set(cid, [ox, oy, 1 / cols, 1 / rows]);
-    });
+    this._maskCamTiles = computeMaskAtlasTiles(camOrder, grid);
   }
 
   _disposeMaskAtlas() {
@@ -358,6 +464,7 @@ export class VideoBillboardManager {
     this._tracks = [];
     this._externalTracks = null;
     this._extCamChoice.clear();
+    this._extSmooth.clear();
     this._disposeMaskAtlas();
     this._bgCache.clear();
     this._exposureGains.clear();
@@ -365,11 +472,12 @@ export class VideoBillboardManager {
   }
 
   _getBgRgba(camId, bgSourceEl) {
+    const rev = bgSourceEl?._bgRevision ?? 0;
     const cached = this._bgCache.get(camId);
-    if (cached && cached.sourceEl === bgSourceEl) return cached.rgba;
+    if (cached && cached.sourceEl === bgSourceEl && cached.revision === rev) return cached.rgba;
     this._detCtx.drawImage(bgSourceEl, 0, 0, DET_W, DET_H);
     const rgba = new Uint8ClampedArray(this._detCtx.getImageData(0, 0, DET_W, DET_H).data);
-    this._bgCache.set(camId, { sourceEl: bgSourceEl, rgba });
+    this._bgCache.set(camId, { sourceEl: bgSourceEl, revision: rev, rgba });
     return rgba;
   }
 
@@ -393,14 +501,16 @@ export class VideoBillboardManager {
           uCropRect: { value: new THREE.Vector4(0, 0, 1, 1) },
           uMaskTile: { value: new THREE.Vector4(0, 0, 1, 1) },
           uCamColorAdjust: { value: new THREE.Vector4(0, 1, 1, 0) },
+          uVideoTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
           uExposureGain: { value: 1.0 },
           uKeyThreshold: { value: this.keyThreshold },
           uHasExactTrack: { value: 0.0 },
-          uHasMaskAtlas: { value: 0.0 }
+          uHasMaskAtlas: { value: 0.0 },
+          uFadeOpacity: { value: 1.0 }
         },
         side: THREE.DoubleSide,
         transparent: true,
-        depthWrite: true,
+        depthWrite: false,
         depthTest: true
       });
       const mesh = new THREE.Mesh(this._unitPlaneGeo, mat);
@@ -539,8 +649,29 @@ export class VideoBillboardManager {
         this._extCamChoice.set(o0.id, { camId: chosen.camId, lastSwitchMs: nowMs });
       }
 
-      const worldW = THREE.MathUtils.clamp(worldH * chosen.cropAspect, 0.35, 2.4);
-      const rollZ = THREE.MathUtils.clamp(chosen.leanRad || 0, -0.52, 0.52);
+      const rawWorldW = THREE.MathUtils.clamp(worldH * chosen.cropAspect, 0.35, 2.4);
+      const rawRollZ = THREE.MathUtils.clamp(chosen.leanRad || 0, -0.52, 0.52);
+
+      // 外部轨迹平滑包络：平滑滚转角、宽度与裁切框，消除相机切换瞬跳与微幅抖动
+      const prevExt = this._extSmooth.get(o0.id);
+      const sameCam = prevExt && prevExt.camId === chosen.camId;
+      const worldW = prevExt ? smoothValueAdaptive(prevExt.width, rawWorldW, 0.05, 0.15, 0.45) : rawWorldW;
+      const rollZ = prevExt ? smoothValueAdaptive(prevExt.rollZ, rawRollZ, 0.02, 0.14, 0.4) : rawRollZ;
+      const crop = sameCam
+        ? [
+            smoothValueAdaptive(prevExt.crop[0], chosen.crop[0], 0.004, 0.2, 0.55),
+            smoothValueAdaptive(prevExt.crop[1], chosen.crop[1], 0.004, 0.2, 0.55),
+            smoothValueAdaptive(prevExt.crop[2], chosen.crop[2], 0.004, 0.2, 0.55),
+            smoothValueAdaptive(prevExt.crop[3], chosen.crop[3], 0.004, 0.2, 0.55)
+          ]
+        : chosen.crop;
+      const firstSeenMs = prevExt ? prevExt.firstSeenMs : nowMs;
+      this._extSmooth.set(o0.id, { camId: chosen.camId, width: worldW, rollZ, crop, firstSeenMs });
+
+      const camItem = camMap.get(chosen.camId);
+      const texW = chosen.pair.videoEl.videoWidth || camItem?.intrinsics?.width || 1280;
+      const texH = chosen.pair.videoEl.videoHeight || camItem?.intrinsics?.height || 720;
+
       nextTracks.push({
         id: o0.id,
         cls: o0.cls,
@@ -553,17 +684,50 @@ export class VideoBillboardManager {
         width: worldW,
         height: worldH,
         footprint: o0.s[0],
-        crop: chosen.crop,
+        crop,
+        texW,
+        texH,
         videoTexture: chosen.pair.videoTexture,
         bgTexture: chosen.pair.bgTexture,
         colorAdjust: chosen.colorAdjust,
-        exposureGain: 1.0,
+        exposureGain: this._exposureGains.get(chosen.camId) ?? 1.0,
         hits: 10,
+        firstSeenMs,
         lastSeen: nowMs
       });
     }
 
+    const activeIds = new Set(nextTracks.map((t) => t.id));
+    for (const id of this._extSmooth.keys()) {
+      if (!activeIds.has(id)) this._extSmooth.delete(id);
+    }
     this._tracks = nextTracks;
+  }
+
+  /**
+   * 使用 PLL 平滑倍速锁相环将离线 AI 掩膜视频时钟锁定在主视频时钟 ±20ms 内（兼容所有带掩膜数据集）
+   */
+  syncMaskClock(nowMs, streamMgr) {
+    if (
+      !this._maskVideo ||
+      this._maskVideo.readyState < 2 ||
+      !Number.isFinite(this._maskVideo.duration) ||
+      nowMs - this._lastMaskSyncMs < 200
+    ) {
+      return;
+    }
+    this._lastMaskSyncMs = nowMs;
+    const mt = streamMgr.getMasterMp4Time?.(nowMs);
+    if (mt === null || mt === undefined) return;
+
+    const action = computeClockSyncAction(this._maskVideo.currentTime, mt, this._maskVideo.duration);
+    if (action.mode === 'seek') {
+      this._maskVideo.currentTime = action.targetTime;
+      if (this._maskVideo.playbackRate !== 1.0) this._maskVideo.playbackRate = 1.0;
+    } else if (Math.abs((this._maskVideo.playbackRate || 1.0) - action.playbackRate) > 0.004) {
+      this._maskVideo.playbackRate = action.playbackRate;
+    }
+    if (this._maskVideo.paused) this._maskVideo.play().catch(() => {});
   }
 
   /**
@@ -571,20 +735,9 @@ export class VideoBillboardManager {
    */
   updateTracks(nowMs, logicalCameras, bboxProjectors, streamMgr) {
     if (!this._detCtx) return this._tracks;
+    this.syncMaskClock(nowMs, streamMgr);
 
     if (this._externalTracks) {
-      // 同步 AI 分割掩膜图集视频时钟到主 MP4 时钟
-      if (this._maskVideo && this._maskVideo.readyState >= 2 && Number.isFinite(this._maskVideo.duration)) {
-        const mt = streamMgr.getMasterMp4Time?.();
-        if (mt !== null && mt !== undefined) {
-          const target = mt % this._maskVideo.duration;
-          const diff = Math.abs(this._maskVideo.currentTime - target);
-          if (Math.min(diff, this._maskVideo.duration - diff) > 0.18) {
-            this._maskVideo.currentTime = target;
-          }
-          if (this._maskVideo.paused) this._maskVideo.play().catch(() => {});
-        }
-      }
       this._updateFromExternalTracks(nowMs, logicalCameras, streamMgr);
     } else if (nowMs - this._lastDetectMs >= 33) {
       this._lastDetectMs = nowMs;
@@ -621,7 +774,8 @@ export class VideoBillboardManager {
     if (!this.visible || !this._detCtx) return;
     this.updateTracks(nowMs, logicalCameras, bboxProjectors, streamMgr);
 
-    // 每帧更新立牌朝向，保持底部着地并平滑面向主相机
+    // 每帧更新立牌朝向，保持底部着地并平滑面向主相机，按由远及近排序渲染消除交叠闪动
+    const activeMeshes = [];
     let poolIdx = 0;
     for (let i = 0; i < this._tracks.length; i++) {
       const tr = this._tracks[i];
@@ -648,10 +802,16 @@ export class VideoBillboardManager {
       const shift = Math.sin(rollZ) * tr.height * 0.42;
       mesh.position.set(tr.x + rightX * shift, tr.y, tr.z + rightZ * shift);
 
+      // 淡入/淡出透明度包络：新出现 180ms 淡入，短暂丢失超过 220ms 后平滑淡出，杜绝骤闪骤灭
+      const fadeIn = tr.firstSeenMs !== undefined ? THREE.MathUtils.clamp((nowMs - tr.firstSeenMs) / 180, 0.05, 1.0) : 1.0;
+      const unseenMs = Math.max(0, nowMs - (tr.lastSeen ?? nowMs));
+      const fadeOut = unseenMs > 220 ? THREE.MathUtils.clamp(1.0 - (unseenMs - 220) / 300, 0.0, 1.0) : 1.0;
+
       const u = mesh.material.uniforms;
       u.uCamVideoTex.value = tr.videoTexture;
       u.uCamBgTex.value = tr.bgTexture;
       u.uCropRect.value.set(tr.crop[0], tr.crop[1], tr.crop[2], tr.crop[3]);
+      u.uVideoTexel.value.set(1 / Math.max(tr.texW || 1280, 1), 1 / Math.max(tr.texH || 720, 1));
       u.uCamColorAdjust.value.set(
         tr.colorAdjust.brightness ?? 0,
         tr.colorAdjust.contrast ?? 1,
@@ -661,6 +821,7 @@ export class VideoBillboardManager {
       u.uExposureGain.value = tr.exposureGain ?? 1.0;
       u.uKeyThreshold.value = this.keyThreshold;
       u.uHasExactTrack.value = tr.exactTrack ? 1.0 : 0.0;
+      u.uFadeOpacity.value = fadeIn * fadeOut;
 
       const tile = tr.camId ? this._maskCamTiles.get(tr.camId) : null;
       if (tile && this._maskTexture && this._maskVideo && this._maskVideo.readyState >= 2) {
@@ -671,6 +832,13 @@ export class VideoBillboardManager {
         u.uMaskAtlasTex.value = this._emptyMaskTex;
         u.uHasMaskAtlas.value = 0.0;
       }
+
+      activeMeshes.push({ mesh, distSq: dx * dx + dy * dy + dz * dz });
+    }
+
+    activeMeshes.sort((a, b) => b.distSq - a.distSq);
+    for (let i = 0; i < activeMeshes.length; i++) {
+      activeMeshes[i].mesh.renderOrder = 2 + i;
     }
 
     for (let i = poolIdx; i < this._pool.length; i++) {
@@ -698,10 +866,35 @@ export class VideoBillboardManager {
 
       const fullW = item.intrinsics.width;
       const fullH = item.intrinsics.height;
-      const exposureGain = estimateExposureGain(vidRgba, bgRgba);
+      const rawGain = estimateExposureGain(vidRgba, bgRgba);
+      const prevGain = this._exposureGains.get(item.id);
+      const exposureGain = prevGain !== undefined ? prevGain * 0.85 + rawGain * 0.15 : rawGain;
       this._exposureGains.set(item.id, exposureGain);
+
+      let maskRgba = null;
+      const maskTile = this._maskCamTiles.get(item.id);
+      if (
+        maskTile &&
+        this._maskDetCtx &&
+        typeof this._maskDetCtx.drawImage === 'function' &&
+        this._maskVideo &&
+        this._maskVideo.readyState >= 2 &&
+        this._maskVideo.videoWidth > 0 &&
+        this._maskVideo.videoHeight > 0
+      ) {
+        const mw = this._maskVideo.videoWidth;
+        const mh = this._maskVideo.videoHeight;
+        // OpenGL V 轴自底向上 -> Canvas 2D Y 轴自顶向下翻转
+        const sx = maskTile[0] * mw;
+        const sy = (1 - maskTile[1] - maskTile[3]) * mh;
+        const sw = maskTile[2] * mw;
+        const sh = maskTile[3] * mh;
+        this._maskDetCtx.drawImage(this._maskVideo, sx, sy, sw, sh, 0, 0, DET_W, DET_H);
+        maskRgba = this._maskDetCtx.getImageData(0, 0, DET_W, DET_H).data;
+      }
+
       const detDiffThresh = Math.max(24, Math.round(this.keyThreshold * 240));
-      const bboxes = extractForegroundBlobsFromRgba(vidRgba, bgRgba, DET_W, DET_H, fullW, fullH, detDiffThresh);
+      const bboxes = extractForegroundBlobsFromRgba(vidRgba, bgRgba, DET_W, DET_H, fullW, fullH, detDiffThresh, maskRgba);
 
       for (const bbox of bboxes) {
         const hit = proj.projectToScene(bbox, 0);
@@ -736,6 +929,8 @@ export class VideoBillboardManager {
         // 严格按原视频裁切区 1:1 像素宽高比计算物理宽度，确保人物绝不拉伸或压扁
         const worldW = THREE.MathUtils.clamp(worldH * cropAspect, 0.35, 2.6);
 
+        const appearance = sampleBoxAppearance(vidRgba, DET_W, DET_H, bbox, fullW, fullH);
+
         observations.push({
           camId: item.id,
           x: hit.x,
@@ -743,8 +938,11 @@ export class VideoBillboardManager {
           z: hit.z,
           width: worldW,
           height: worldH,
+          texW: pair.videoEl.videoWidth || fullW,
+          texH: pair.videoEl.videoHeight || fullH,
           distToCam,
           viewCost,
+          appearance,
           crop: [u1 / fullW, 1.0 - v2 / fullH, u2 / fullW, 1.0 - v1 / fullH],
           videoTexture: pair.videoTexture,
           bgTexture: pair.bgTexture,
@@ -833,29 +1031,31 @@ export class VideoBillboardManager {
         }
 
         const sameCam = chosenObs.camId === prev.camId;
-        const a = 0.40;
         const crop = sameCam
           ? [
-              prev.crop[0] + (chosenObs.crop[0] - prev.crop[0]) * 0.45,
-              prev.crop[1] + (chosenObs.crop[1] - prev.crop[1]) * 0.45,
-              prev.crop[2] + (chosenObs.crop[2] - prev.crop[2]) * 0.45,
-              prev.crop[3] + (chosenObs.crop[3] - prev.crop[3]) * 0.45
+              smoothValueAdaptive(prev.crop[0], chosenObs.crop[0], 0.008, 0.16, 0.5),
+              smoothValueAdaptive(prev.crop[1], chosenObs.crop[1], 0.008, 0.16, 0.5),
+              smoothValueAdaptive(prev.crop[2], chosenObs.crop[2], 0.008, 0.16, 0.5),
+              smoothValueAdaptive(prev.crop[3], chosenObs.crop[3], 0.008, 0.16, 0.5)
             ]
           : chosenObs.crop;
 
         nextTracks.push({
           camId: chosenObs.camId,
-          x: prev.x + (c.x - prev.x) * a,
-          y: prev.y + (c.y - prev.y) * a,
-          z: prev.z + (c.z - prev.z) * a,
-          width: prev.width + (chosenObs.width - prev.width) * 0.25,
-          height: prev.height + (chosenObs.height - prev.height) * 0.25,
+          x: smoothValueAdaptive(prev.x, c.x, 0.06, 0.18, 0.48),
+          y: smoothValueAdaptive(prev.y, c.y, 0.04, 0.18, 0.48),
+          z: smoothValueAdaptive(prev.z, c.z, 0.06, 0.18, 0.48),
+          width: smoothValueAdaptive(prev.width, chosenObs.width, 0.06, 0.12, 0.35),
+          height: smoothValueAdaptive(prev.height, chosenObs.height, 0.06, 0.12, 0.35),
+          texW: chosenObs.texW,
+          texH: chosenObs.texH,
           crop,
           videoTexture: chosenObs.videoTexture,
           bgTexture: chosenObs.bgTexture,
           colorAdjust: chosenObs.colorAdjust,
           exposureGain: chosenObs.exposureGain,
           hits: Math.min(prev.hits + 1, 100),
+          firstSeenMs: prev.firstSeenMs ?? nowMs,
           lastCamSwitchMs,
           lastSeen: nowMs
         });
@@ -867,21 +1067,24 @@ export class VideoBillboardManager {
           z: c.z,
           width: c.bestObs.width,
           height: c.bestObs.height,
+          texW: c.bestObs.texW,
+          texH: c.bestObs.texH,
           crop: c.bestObs.crop,
           videoTexture: c.bestObs.videoTexture,
           bgTexture: c.bestObs.bgTexture,
           colorAdjust: c.bestObs.colorAdjust,
           exposureGain: c.bestObs.exposureGain,
           hits: 1,
+          firstSeenMs: nowMs,
           lastCamSwitchMs: nowMs,
           lastSeen: nowMs
         });
       }
     }
 
-    // 短暂遮挡保持 420ms，防止经过货架/托盘边缘时瞬断闪烁
+    // 短暂遮挡保持 520ms（配合后 300ms 平滑淡出），防止经过货架/托盘边缘时瞬断闪烁
     for (let i = 0; i < this._tracks.length; i++) {
-      if (!usedPrev.has(i) && nowMs - this._tracks[i].lastSeen < 420) {
+      if (!usedPrev.has(i) && nowMs - this._tracks[i].lastSeen < 520) {
         nextTracks.push(this._tracks[i]);
       }
     }

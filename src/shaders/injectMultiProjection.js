@@ -177,22 +177,23 @@ export function injectMultiProjection(material, sharedUniforms) {
             continue;
           }
 
-          // 5. 深度遮挡剔除（支持 PCF 3x3 软边缘滤波，使用静态下标采样器）
+          // 5. 深度遮挡剔除（支持斜率自适应偏移 Slope-Scaled Bias + PCF 3x3 软边缘滤波）
           float visibility = 1.0;
           if (uEnableOcclusion) {
+            float slopeBias = uDepthBias * clamp(1.35 - ndotv, 0.35, 2.2);
             if (uEnablePCF) {
               float visSum = 0.0;
               for (int ox = -1; ox <= 1; ox++) {
                 for (int oy = -1; oy <= 1; oy++) {
                   vec2 sampleUV = clamp(depthUV + vec2(float(ox), float(oy)) * uDepthTexelSize, 0.0, 1.0);
                   float closestDepth = sampleDepthSlot(i, sampleUV);
-                  visSum += (currentDepth - uDepthBias <= closestDepth) ? 1.0 : 0.0;
+                  visSum += (currentDepth - slopeBias <= closestDepth) ? 1.0 : 0.0;
                 }
               }
               visibility = visSum / 9.0;
             } else {
               float closestDepth = sampleDepthSlot(i, depthUV);
-              visibility = (currentDepth - uDepthBias <= closestDepth) ? 1.0 : 0.0;
+              visibility = (currentDepth - slopeBias <= closestDepth) ? 1.0 : 0.0;
             }
             if (visibility <= 0.001) continue;
           }

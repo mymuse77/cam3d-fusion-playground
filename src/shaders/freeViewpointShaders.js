@@ -56,12 +56,13 @@ export const MATTE_RAW_FRAG = `
     float lumBg = dot(bg, vec3(0.299, 0.587, 0.114));
     float chromaDiff = abs((fg.r - lumFg) - (bg.r - lumBg)) + abs((fg.b - lumFg) - (bg.b - lumBg));
 
-    float conf = smoothstep(uKey * 0.85, uKey * 0.85 + 0.05, maxDiff);
-    // 投影暗影：亮度落在背景 52%~93% 且色度几乎不变（是否剔除由着色阶段按离地高度决定）
-    // 深色歧义：比背景暗得多且色度不变，可能是深色衣物/机身，也可能是脚下的接触阴影或地面倒影
-    bool lowChroma = chromaDiff < 0.045;
-    float shadow = (lowChroma && lumFg < lumBg * 0.93 && lumFg > lumBg * 0.52) ? conf : 0.0;
-    float dark = (lowChroma && lumFg <= lumBg * 0.52) ? conf : 0.0;
+    float conf = smoothstep(uKey * 0.85, uKey * 0.85 + 0.065, maxDiff);
+    // 连续软化暗影与深色歧义权重（消除二值临界跳变引发的 30Hz 噪点闪烁）
+    float lowChroma = 1.0 - smoothstep(0.032, 0.062, chromaDiff);
+    float ratio = lumFg / max(lumBg, 0.02);
+    float inShadowBand = smoothstep(0.46, 0.56, ratio) * (1.0 - smoothstep(0.89, 0.96, ratio));
+    float shadow = conf * lowChroma * inShadowBand;
+    float dark = conf * lowChroma * (1.0 - smoothstep(0.46, 0.56, ratio));
 
     if (uHasMask > 0.5) {
       float r = uTrimapPx;
@@ -70,29 +71,32 @@ export const MATTE_RAW_FRAG = `
       float t0 = maskTap(vec2(r, 0.0)), t1 = maskTap(vec2(-r, 0.0)), t2 = maskTap(vec2(0.0, r)), t3 = maskTap(vec2(0.0, -r));
       float t4 = maskTap(vec2(d, d)), t5 = maskTap(vec2(-d, d)), t6 = maskTap(vec2(d, -d)), t7 = maskTap(vec2(-d, -d));
       float core = min(ai, min(min(min(t0, t1), min(t2, t3)), min(min(t4, t5), min(t6, t7))));
-      float gate = smoothstep(0.28, 0.68, ai);
-      float sure = smoothstep(0.28, 0.68, core);
-      float filled = gate * sure * smoothstep(uKey * 0.4, uKey * 0.4 + 0.04, maxDiff);
-      conf = max(gate * conf, filled);
-      // 靠低门限补进来的像素若只是略暗且色度不变，同样可能是淡影：打上暗影标记，交由近地面规则处理
-      shadow = max(gate * shadow, (lowChroma && lumFg < lumBg && lumFg > lumBg * 0.52) ? filled : 0.0);
-      dark *= gate;
+      // 方案一：AI 掩膜确认的人体区直接 100% 实心保底，绝不再乘背景色差 maxDiff 导致撞色衣服破洞
+      float aiSolid = smoothstep(0.30, 0.62, ai);
+      float gate = smoothstep(0.14, 0.50, ai);
+      float sure = smoothstep(0.28, 0.65, core);
+      conf = max(aiSolid, gate * conf * 0.85);
+      // 解除内核区暗影/深色误杀：保护黑鞋、深色裤腿与黑色机器人不被地面暗影规则擦除
+      shadow = shadow * gate * (1.0 - sure);
+      dark = dark * gate * (1.0 - sure);
     }
     gl_FragColor = vec4(conf, shadow, dark, 1.0);
   }
 `;
 
 /**
- * 抠像阶段 B：形态学精修，输出抠像图集
- * R = 精细抠像（内部小洞桥接，决定最终轮廓 Alpha）
+ * 抠像阶段 B：形态学精修 + 3x3 高斯抗锯齿 + 运动自适应时域稳像，输出抠像图集
+ * R = 精细抠像（内部小洞桥接 + 抗锯齿与时域去抖，决定最终轮廓 Alpha）
  * G = 支撑抠像（成片前景略微外扩并滤除孤立噪点，用于跨相机一致性表决）
  * B = 暗影标记，A = 深色歧义标记
  */
 export const MATTE_REFINE_FRAG = `
   uniform sampler2D uRaw;
+  uniform sampler2D uPrevAtlas;
   uniform vec4 uTileRect;   // 图集内瓦片 (offsetX, offsetY, sizeX, sizeY)
   uniform vec2 uTexel;
   uniform float uDilatePx;
+  uniform float uTemporalBlend;
   varying vec2 vUv;
 
   vec2 tap(vec2 offPx) {
@@ -107,15 +111,31 @@ export const MATTE_REFINE_FRAG = `
     float d1 = r1 * 0.7071;
     float d2 = r2 * 0.7071;
 
-    vec3 c = texture2D(uRaw, uTileRect.xy + vUv * uTileRect.zw).rgb;
+    vec2 tileUv = uTileRect.xy + vUv * uTileRect.zw;
+    vec3 c = texture2D(uRaw, tileUv).rgb;
     vec2 e1 = tap(vec2(r1, 0.0)), w1 = tap(vec2(-r1, 0.0)), n1 = tap(vec2(0.0, r1)), s1 = tap(vec2(0.0, -r1));
     vec2 e2 = tap(vec2(r2, 0.0)), w2 = tap(vec2(-r2, 0.0)), n2 = tap(vec2(0.0, r2)), s2 = tap(vec2(0.0, -r2));
     vec2 a1 = tap(vec2(d1, d1)), b1 = tap(vec2(-d1, d1)), g1 = tap(vec2(d1, -d1)), h1 = tap(vec2(-d1, -d1));
     vec2 a2 = tap(vec2(d2, d2)), b2 = tap(vec2(-d2, d2)), g2 = tap(vec2(d2, -d2)), h2 = tap(vec2(-d2, -d2));
 
+    // 1-texel 3x3 高斯抗锯齿（tap 入参为像素偏移，直接传 1.0 像素步长）
+    float aaN = tap(vec2(0.0, 1.0)).r, aaS = tap(vec2(0.0, -1.0)).r;
+    float aaE = tap(vec2(1.0, 0.0)).r, aaW = tap(vec2(-1.0, 0.0)).r;
+    float aaNE = tap(vec2(1.0, 1.0)).r, aaNW = tap(vec2(-1.0, 1.0)).r;
+    float aaSE = tap(vec2(1.0, -1.0)).r, aaSW = tap(vec2(-1.0, -1.0)).r;
+    float aaAlpha = (c.r * 4.0 + (aaN + aaS + aaE + aaW) * 2.0 + (aaNE + aaNW + aaSE + aaSW)) / 16.0;
+
     float hBridge = min(max(w1.r, w2.r), max(e1.r, e2.r));
     float vBridge = min(max(s1.r, s2.r), max(n1.r, n2.r));
-    float sharp = max(c.r, smoothstep(0.42, 0.85, max(hBridge, vBridge)));
+    float sharp = max(aaAlpha, smoothstep(0.45, 0.85, max(hBridge, vBridge)));
+
+    // 运动自适应时域稳像：静止或微幅噪点边缘混合上一帧平滑结果，显著变化边缘立即放行防拖尾
+    if (uTemporalBlend > 0.001) {
+      float prevSharp = texture2D(uPrevAtlas, tileUv).r;
+      float diff = abs(sharp - prevSharp);
+      float adapt = uTemporalBlend * (1.0 - smoothstep(0.32, 0.62, diff));
+      sharp = mix(sharp, prevSharp, adapt);
+    }
 
     // 取邻域占比而非最大值：成片前景向外扩，孤立噪点与细线（压缩噪声、地面标线边缘）被滤除
     vec2 sum1 = e1 + w1 + n1 + s1 + a1 + b1 + g1 + h1;
@@ -157,11 +177,16 @@ export const GLSL_STATIC_OCCLUDED = `
 export const MAX_TARGETS = 24;
 
 export const CARD_VERT = `
+  uniform float uCardBow;
   varying vec3 vWorldPos;
   varying vec2 vUv;
   void main() {
     vUv = uv;
-    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vec3 pos = position;
+    // 微弧度竖直柱面浮雕：躯干中轴向观察/主相机侧自然微凸，边缘锚定原平面，降低跨大基线相机切换视差
+    float arch = cos(clamp(pos.x / 0.42, -1.0, 1.0) * 1.5707963);
+    pos.z += uCardBow * arch;
+    vec4 wp = modelMatrix * vec4(pos, 1.0);
     vWorldPos = wp.xyz;
     gl_Position = projectionMatrix * viewMatrix * wp;
   }
@@ -192,6 +217,7 @@ export const CARD_FRAG = `
   uniform vec4 uDistortion[MAX_CAMS];
   uniform vec4 uColorAdjust[MAX_CAMS];
   uniform vec3 uColorGain[MAX_CAMS];
+  uniform float uLiveGain[MAX_CAMS];   // 实时视频相对静态底图的动态曝光漂移比
   uniform float uCamWeight[MAX_CAMS];  // 每路相机在本面片上的着色权重（由 CPU 按目标选定主相机并随时间淡入淡出）
   uniform float uSupportRadius;  // 一致性表决的空间容差（米）
   uniform vec4 uTargets[MAX_TARGETS];        // 全部目标 (x, 脚底 y, z, 躯干半径)
@@ -202,6 +228,7 @@ export const CARD_FRAG = `
   uniform float uCardHeight;
   uniform vec2 uCardNormal;      // 竖直面片的水平法向 (x, z)
   uniform float uFlat;           // 1 = 低矮目标的水平面片（盖在目标顶面高度）
+  uniform float uFadeOpacity;    // 淡入透明度包络
   varying vec3 vWorldPos;
   varying vec2 vUv;
 
@@ -285,8 +312,9 @@ ${GLSL_STATIC_OCCLUDED}
     vec3 accColor = vec3(0.0);
     float accAlpha = 0.0;
     float accWeight = 0.0;
-    int approvals = 0;   // 归属明确且看到前景的相机数
-    int vetoes = 0;      // 看得见这里却没看到前景的相机数
+    bool hasCleanPrimary = false;
+    float approvalsF = 0.0;  // 归属明确且看到前景的连续共识票数
+    float vetoesF = 0.0;     // 看得见这里却没看到前景的连续否决票数
     float approveWeight = 0.0;
     float vetoWeight = 0.0;
 
@@ -310,27 +338,51 @@ ${GLSL_STATIC_OCCLUDED}
       float shadowTop = clamp(0.7 * toCam.y / max(length(toCam.xz), 1e-3), 0.3, 1.2);
       float low = (1.0 - uFlat) * (1.0 - smoothstep(shadowTop * 0.6, shadowTop, heightAboveFoot));
 
-      if (nearbySupport(i, uv, -viewPos.z, low) < 0.5) {
-        vetoes++;
-        vetoWeight += camW;
-        continue;
-      }
-      // 归属存疑的相机仍参与着色，但不计入赞成票：只要有别的相机看见这里是空的就会被否决
-      if (claim == 0) {
-        approvals++;
-        approveWeight += camW;
-      }
-
       // 视线几乎贴着面片掠过（含近乎垂直俯拍竖直面片）的相机会把画面拉成长条，不参与着色
       float facing = uFlat > 0.5 ? abs(toCam.y) : abs(dot(toCam.xz, uCardNormal));
       float frontal = smoothstep(0.3, 0.55, facing);
-      if (frontal <= 0.0) continue;
-      float w = frontal * camW;
 
+      // 主相机（及交叉淡化过渡中的前主相机）且视线未擦过他人：独占完整呈现全身轮廓，不再被副相机的视差反对票削断四肢
+      if (camW >= 0.05 && claim == 0) {
+        if (frontal <= 0.0) continue;
+        vec4 matte = sampleMatte(i, uv);
+        float alpha = matte.r * (1.0 - matte.b * low) * (1.0 - matte.a * low * (1.0 - inBody));
+        if (alpha <= 0.02) {
+          vetoesF += 1.0;
+          vetoWeight += camW;
+          continue;
+        }
+
+        hasCleanPrimary = true;
+        float w = frontal * camW;
+        vec3 liveSrgb = clamp(sampleLiveSlot(i, uv) / max(uLiveGain[i], 0.5), 0.0, 1.0);
+        vec3 color = pow(liveSrgb, vec3(2.2));
+        color = applyColorAdjust(color, uColorAdjust[i]) * uColorGain[i];
+
+        accColor += color * (w * alpha);
+        accAlpha += w * alpha;
+        accWeight += w;
+        continue;
+      }
+
+      float sup = nearbySupport(i, uv, -viewPos.z, low);
+      float agree = smoothstep(0.25, 0.72, sup);
+      float disagree = 1.0 - agree;
+      if (claim == 0) {
+        approvalsF += agree;
+        approveWeight += camW * agree;
+      }
+      vetoesF += disagree;
+      vetoWeight += camW * disagree;
+      if (agree < 0.05 || frontal <= 0.0) continue;
+
+      float w = frontal * camW * agree;
       vec4 matte = sampleMatte(i, uv);
       float alpha = matte.r * (1.0 - matte.b * low) * (1.0 - matte.a * low * (1.0 - inBody));
 
-      vec3 color = pow(max(sampleLiveSlot(i, uv), vec3(0.0)), vec3(2.2));
+      // 先抵消当前帧相对静态底图的自动曝光波动，再套用跨相机统一色彩增益，确保人物与脚下底图及邻镜无缝融合
+      vec3 liveSrgb = clamp(sampleLiveSlot(i, uv) / max(uLiveGain[i], 0.5), 0.0, 1.0);
+      vec3 color = pow(liveSrgb, vec3(2.2));
       color = applyColorAdjust(color, uColorAdjust[i]) * uColorGain[i];
 
       accColor += color * (w * alpha);
@@ -338,13 +390,20 @@ ${GLSL_STATIC_OCCLUDED}
       accWeight += w;
     }
 
-    // 一致性表决：反对票多于赞成票则否决；平票时躯干范围内听从更贴近观察方向的一方，
-    // 躯干范围外（四肢伸展区）更易混入重影与噪点，平票即否决
-    bool tie = vetoes > 0 && vetoes == approvals;
-    bool rejected = vetoes > approvals || (tie && (inBody < 0.5 || vetoWeight > approveWeight));
-    if (rejected || accWeight <= 0.0) discard;
-    // 次要相机在主相机判为背景处的零星贡献会形成半透明残影，收紧 Alpha 曲线将其滤除
-    float alpha = smoothstep(0.08, 0.6, accAlpha / accWeight);
+    if (accWeight <= 0.0) discard;
+    float alpha;
+    if (hasCleanPrimary) {
+      alpha = smoothstep(0.08, 0.55, accAlpha / accWeight) * uFadeOpacity;
+    } else {
+      float totalVotes = approvalsF + vetoesF;
+      if (totalVotes <= 1e-4) discard;
+      float voteRatio = approvalsF / totalVotes;
+      float wRatio = approveWeight / max(approveWeight + vetoWeight, 1e-4);
+      float effConsensus = mix(voteRatio, max(voteRatio, wRatio * 0.85), inBody * 0.5);
+      float gateLo = mix(0.46, 0.36, inBody);
+      float consensusAlpha = smoothstep(gateLo, gateLo + 0.18, effConsensus);
+      alpha = smoothstep(0.10, 0.68, accAlpha / accWeight) * consensusAlpha * uFadeOpacity;
+    }
     if (alpha < 0.02) discard;
 
     gl_FragColor = vec4(accColor / max(accAlpha, 1e-30), alpha);

@@ -525,6 +525,18 @@ export function solveCameraPnP({
   }
   const reprojectionErrorPx = totalErr / bestInliers.length;
 
+  const reprojectedPts2D = [];
+  const pointErrorsPx = [];
+  for (let i = 0; i < n; i++) {
+    const pcv = mat3Vec(final.R, pts3D[i]);
+    pcv[0] += final.t[0];
+    pcv[1] += final.t[1];
+    pcv[2] += final.t[2];
+    const [pu, pv] = projectCVPointToPixel(pcv, intrinsics, distortion);
+    reprojectedPts2D.push([+pu.toFixed(2), +pv.toFixed(2)]);
+    pointErrorsPx.push(+Math.hypot(pu - pts2D[i][0], pv - pts2D[i][1]).toFixed(2));
+  }
+
   // R_three = R_cv^T * diag(1, -1, -1), pos_three = -R_cv^T * t_cv
   const R = final.R;
   const t = final.t;
@@ -553,17 +565,20 @@ export function solveCameraPnP({
     reprojectionErrorPx: +reprojectionErrorPx.toFixed(3),
     inliers: bestInliers,
     inlierCount: bestInliers.length,
-    totalCount: n
+    totalCount: n,
+    reprojectedPts2D,
+    pointErrorsPx
   };
 }
 
 /**
- * 挂载轻量 Web 端 2D/3D 配对标定弹窗控制器
+ * 挂载轻量 Web 端 2D/3D 配对标定弹窗控制器（含 4x 局部放大镜与重投影误差回显）
  */
 export function mountWebCalibratorModal({
   getSelectedCamera,
   getCaptureSource,
   getPoints3D,
+  onIntrinsicsResize,
   onApplyCalibration
 }) {
   const modal = document.getElementById('calib-modal');
@@ -576,6 +591,14 @@ export function mountWebCalibratorModal({
   let camWidth = 1920;
   let camHeight = 1080;
   let pts2D = [];
+  let lastResult = null;
+  let hoverPos = null;
+
+  const syncCamResolutionIfNeeded = (camItem, w, h) => {
+    if (!camItem || !(w > 0) || !(h > 0)) return;
+    if (camItem.intrinsics.width === w && camItem.intrinsics.height === h) return;
+    onIntrinsicsResize?.(camItem, w, h);
+  };
 
   const redraw = () => {
     const cw = canvas.width;
@@ -592,33 +615,142 @@ export function mountWebCalibratorModal({
       ctx.fillText('请点击「抓取当前视频帧」或上传标定参考图，然后左键按 3D 采点顺序点击 2D 对应点', 24, 40);
     }
 
+    const inlierSet = lastResult ? new Set(lastResult.inliers) : null;
+
     pts2D.forEach(([u, v], idx) => {
       const px = (u / camWidth) * cw;
       const py = (v / camHeight) * ch;
+
+      if (lastResult?.reprojectedPts2D?.[idx]) {
+        const [ru, rv] = lastResult.reprojectedPts2D[idx];
+        const rx = (ru / camWidth) * cw;
+        const ry = (rv / camHeight) * ch;
+        const errPx = lastResult.pointErrorsPx?.[idx] ?? 0;
+        const isInlier = inlierSet ? inlierSet.has(idx) : errPx <= 3.0;
+        const lineCol = isInlier ? '#22c55e' : '#f97316';
+
+        ctx.save();
+        ctx.strokeStyle = lineCol;
+        ctx.lineWidth = isInlier ? 2 : 2.5;
+        if (!isInlier) ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(rx, ry);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(rx, ry, 5, 0, Math.PI * 2);
+        ctx.strokeStyle = lineCol;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = isInlier ? '#86efac' : '#fdba74';
+        ctx.font = 'bold 12px monospace';
+        const tag = isInlier ? `#${idx + 1} (${errPx}px)` : `#${idx + 1} [外点 ${errPx}px]`;
+        ctx.fillText(tag, px + 10, py - 6);
+      } else {
+        ctx.fillStyle = '#fde047';
+        ctx.font = 'bold 14px monospace';
+        ctx.fillText(`#${idx + 1}`, px + 9, py - 6);
+      }
+
       ctx.fillStyle = '#ef4444';
       ctx.beginPath();
-      ctx.arc(px, py, 6, 0, Math.PI * 2);
+      ctx.arc(px, py, 5.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    });
+
+    // 4x 局部放大镜（精确辅助像素落点）
+    if (bgImage && hoverPos) {
+      const srcW = bgImage.width || bgImage.naturalWidth || camWidth;
+      const srcH = bgImage.height || bgImage.naturalHeight || camHeight;
+      const radius = 68;
+      const zoom = 4;
+      const sampleR = radius / zoom;
+      const sxCenter = (hoverPos.x / cw) * srcW;
+      const syCenter = (hoverPos.y / ch) * srcH;
+
+      let mx = hoverPos.x + radius + 18;
+      let my = hoverPos.y - radius - 18;
+      if (mx + radius > cw - 8) mx = hoverPos.x - radius - 18;
+      if (my - radius < 8) my = hoverPos.y + radius + 18;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(mx, my, radius, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.fillStyle = '#020617';
+      ctx.fillRect(mx - radius, my - radius, radius * 2, radius * 2);
+      ctx.drawImage(
+        bgImage,
+        sxCenter - sampleR,
+        syCenter - sampleR,
+        sampleR * 2,
+        sampleR * 2,
+        mx - radius,
+        my - radius,
+        radius * 2,
+        radius * 2
+      );
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.95)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(mx - 14, my);
+      ctx.lineTo(mx + 14, my);
+      ctx.moveTo(mx, my - 14);
+      ctx.lineTo(mx, my + 14);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(mx, my, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2;
       ctx.stroke();
 
+      const uHover = Math.round((hoverPos.x / cw) * camWidth);
+      const vHover = Math.round((hoverPos.y / ch) * camHeight);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+      ctx.fillRect(mx - 42, my + radius - 20, 84, 18);
       ctx.fillStyle = '#fde047';
-      ctx.font = 'bold 14px monospace';
-      ctx.fillText(`#${idx + 1}`, px + 9, py - 6);
-    });
+      ctx.font = 'bold 11px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${uHover}, ${vHover}`, mx, my + radius - 7);
+      ctx.restore();
+    }
 
     const pts3D = getPoints3D();
     const camItem = getSelectedCamera();
-    summaryEl.textContent = `当前相机: ${camItem?.id || '-'} (${camWidth}x${camHeight}) | 3D 点: ${pts3D.length} 个 | 2D 点: ${pts2D.length} 个`;
+    if (lastResult) {
+      summaryEl.style.color = '#4ade80';
+      summaryEl.textContent = `求解成功！内点 ${lastResult.inlierCount}/${lastResult.totalCount} | 平均误差 ${lastResult.reprojectionErrorPx} px —— 绿圈=重投影位置，橙红线=外点，核对无误后关闭即可`;
+    } else {
+      summaryEl.style.color = '#fde047';
+      summaryEl.textContent = `当前相机: ${camItem?.id || '-'} (${camWidth}x${camHeight}) | 3D 点: ${pts3D.length} 个 | 2D 点: ${pts2D.length} 个（右键可撤销）`;
+    }
   };
 
   const captureFromCamera = () => {
     const camItem = getSelectedCamera();
     if (!camItem) return;
-    camWidth = camItem.intrinsics.width || 1920;
-    camHeight = camItem.intrinsics.height || 1080;
+    lastResult = null;
     const src = getCaptureSource(camItem.id);
+    const actualW = src?.videoWidth || src?.naturalWidth || src?.width || 0;
+    const actualH = src?.videoHeight || src?.naturalHeight || src?.height || 0;
+    if (actualW > 16 && actualH > 16) {
+      camWidth = actualW;
+      camHeight = actualH;
+      syncCamResolutionIfNeeded(camItem, actualW, actualH);
+    } else {
+      camWidth = camItem.intrinsics.width || 1920;
+      camHeight = camItem.intrinsics.height || 1080;
+    }
     if (src) {
       const off = document.createElement('canvas');
       off.width = camWidth;
@@ -629,11 +761,26 @@ export function mountWebCalibratorModal({
     redraw();
   };
 
+  canvas.addEventListener('mousemove', (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    hoverPos = {
+      x: ((ev.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((ev.clientY - rect.top) / rect.height) * canvas.height
+    };
+    redraw();
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    hoverPos = null;
+    redraw();
+  });
+
   canvas.addEventListener('click', (ev) => {
     const rect = canvas.getBoundingClientRect();
     const rx = (ev.clientX - rect.left) / rect.width;
     const ry = (ev.clientY - rect.top) / rect.height;
     pts2D.push([Math.round(rx * camWidth), Math.round(ry * camHeight)]);
+    lastResult = null;
     redraw();
   });
 
@@ -641,6 +788,7 @@ export function mountWebCalibratorModal({
     ev.preventDefault();
     if (pts2D.length) {
       pts2D.pop();
+      lastResult = null;
       redraw();
     }
   });
@@ -653,7 +801,9 @@ export function mountWebCalibratorModal({
     img.onload = () => {
       camWidth = img.naturalWidth || camWidth;
       camHeight = img.naturalHeight || camHeight;
+      syncCamResolutionIfNeeded(getSelectedCamera(), camWidth, camHeight);
       bgImage = img;
+      lastResult = null;
       URL.revokeObjectURL(url);
       redraw();
     };
@@ -670,10 +820,12 @@ export function mountWebCalibratorModal({
   document.getElementById('btn-calib-capture').onclick = captureFromCamera;
   document.getElementById('btn-calib-undo').onclick = () => {
     pts2D.pop();
+    lastResult = null;
     redraw();
   };
   document.getElementById('btn-calib-clear').onclick = () => {
     pts2D = [];
+    lastResult = null;
     redraw();
   };
 
@@ -697,11 +849,9 @@ export function mountWebCalibratorModal({
         distortion: camItem.distortion,
         useRansac: pts3D.length >= 7
       });
+      lastResult = result;
       onApplyCalibration(camItem, result);
-      modal.style.display = 'none';
-      alert(
-        `求解成功！\n内点: ${result.inlierCount}/${result.totalCount}\n平均重投影误差: ${result.reprojectionErrorPx} px`
-      );
+      redraw();
     } catch (err) {
       alert('PnP 求解失败: ' + err.message);
     }

@@ -48,12 +48,15 @@ export class CameraScheduler {
   }
 
   registerCamera(entry) {
+    const enabled = entry.enabled !== false;
     const helper = new THREE.CameraHelper(entry.camera);
+    helper.visible = enabled;
     this.helperGroup.add(helper);
 
     const bounds = this._computeFrustumBounds(entry.camera);
     const item = {
       ...entry,
+      enabled,
       colorAdjust: entry.colorAdjust || { brightness: 0.0, contrast: 1.0, saturation: 1.0 },
       colorGain: [1, 1, 1],
       helper,
@@ -61,6 +64,35 @@ export class CameraScheduler {
       effectiveCenter: bounds.effectiveCenter
     };
     this.logicalCameras.push(item);
+    return item;
+  }
+
+  /**
+   * 移除指定 ID 的逻辑相机并立刻刷新激活槽位
+   */
+  removeCamera(camId) {
+    const idx = this.logicalCameras.findIndex((item) => item.id === camId);
+    if (idx < 0) return false;
+    const [removed] = this.logicalCameras.splice(idx, 1);
+    if (removed.helper) {
+      this.helperGroup.remove(removed.helper);
+      disposeObject3D(removed.helper);
+    }
+    this.activeIds.delete(camId);
+    this.slotMap = this.slotMap.filter((item) => item.id !== camId);
+    this.update(typeof performance !== 'undefined' ? performance.now() : 0, true);
+    return true;
+  }
+
+  /**
+   * 单独启用或禁用指定相机参与投影与调度
+   */
+  setCameraEnabled(camId, enabled) {
+    const item = this.getCameraById(camId);
+    if (!item) return null;
+    item.enabled = !!enabled;
+    if (item.helper) item.helper.visible = item.enabled;
+    this.update(typeof performance !== 'undefined' ? performance.now() : 0, true);
     return item;
   }
 
@@ -131,6 +163,7 @@ export class CameraScheduler {
     const candidates = [];
 
     for (const item of this.logicalCameras) {
+      if (item.enabled === false) continue;
       if (!this._frustum.intersectsSphere(item.boundingSphere)) continue;
 
       const refPt = item.effectiveCenter || item.boundingSphere.center;

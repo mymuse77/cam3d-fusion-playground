@@ -4,6 +4,7 @@ import { glslSlotSampler, GLSL_SAMPLE_MATTE, GLSL_STATIC_OCCLUDED } from './free
 
 export const OCCUPANCY_SAMPLE_COUNT = 8;
 export const OCCUPANCY_NO_GROUND = -1e4;
+export const MAX_OCCLUDERS = 24;
 // 落地接触检验：落脚点下方的屏幕空间偏移（占画面高度的比例）
 export const OCCUPANCY_FOOT_BELOW_UV = 0.03;
 // 逐相机前景查询的空间容差（米）
@@ -51,6 +52,7 @@ export const GROUND_HEIGHT_FRAG = `
  */
 export const OCCUPANCY_FRAG = `
   #define MAX_CAMS ${MAX_CAMS}
+  #define MAX_OCCLUDERS ${MAX_OCCLUDERS}
   #define SAMPLES ${OCCUPANCY_SAMPLE_COUNT}
   #define SUPPORT_TOLERANCE ${OCCUPANCY_SUPPORT_TOLERANCE.toFixed(3)}
   #define OCCLUDED_FEET_PENALTY 0.9
@@ -64,8 +66,12 @@ export const OCCUPANCY_FRAG = `
   uniform vec2 uAtlasPad;
   uniform mat4 uProjViewMatrix[MAX_CAMS];
   uniform mat4 uProjProjectionMatrix[MAX_CAMS];
+  uniform vec3 uProjCamPos[MAX_CAMS];
   uniform vec4 uIntrinsics[MAX_CAMS];
   uniform vec4 uDistortion[MAX_CAMS];
+  uniform vec4 uOccluders[MAX_OCCLUDERS];       // 已知成熟目标柱体 (x, baseY, z, radius)
+  uniform float uOccluderHeights[MAX_OCCLUDERS];
+  uniform int uOccluderCount;
   uniform sampler2D uHeightTex;
   uniform vec2 uGridOrigin;
   uniform vec2 uGridSize;
@@ -75,6 +81,29 @@ export const OCCUPANCY_FRAG = `
 ${glslSlotSampler('sampleDepthSlot', 'uDepthMap', 'float', 'r')}
 ${GLSL_SAMPLE_MATTE}
 ${GLSL_STATIC_OCCLUDED}
+
+  // 射线排他解释（Explain-Away）：若该相机看向采样点 p 的视线已先穿过更靠近相机的已知成熟目标躯干，
+  // 则画面上的前景像素已被前方目标解释，该相机对后方格子作弃权处理（避免多路射线在后方空地交汇出幻影峰）
+  bool dynamicOccluded(int i, vec3 p) {
+    vec2 origin = uProjCamPos[i].xz;
+    vec2 dir = p.xz - origin;
+    float len2 = max(dot(dir, dir), 1e-6);
+    float len = sqrt(len2);
+    for (int j = 0; j < MAX_OCCLUDERS; j++) {
+      if (j >= uOccluderCount) break;
+      vec4 occ = uOccluders[j];
+      float s = dot(occ.xz - origin, dir) / len2;
+      if (s <= 0.02) continue;
+      float behindDist = (1.0 - s) * len;
+      if (behindDist <= max(occ.w + 0.55, 0.85)) continue;
+      float gap = distance(origin + dir * s, occ.xz);
+      if (gap > occ.w + 0.12) continue;
+      float yAt = uProjCamPos[i].y + (p.y - uProjCamPos[i].y) * s;
+      if (yAt < occ.y - 0.05 || yAt > occ.y + uOccluderHeights[j] + 0.10) continue;
+      return true;
+    }
+    return false;
+  }
 
   float matteSupport(int i, vec2 uv) {
     vec4 m = sampleMatte(i, uv);
@@ -88,7 +117,7 @@ ${GLSL_STATIC_OCCLUDED}
     if (viewPos.z >= -0.05) return -1.0;
     vec2 uv = computeDistortedUV(viewPos.xyz, uIntrinsics[i], uDistortion[i]);
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0) return -1.0;
-    if (checkStatic && staticOccluded(i, viewPos)) return -1.0;
+    if (checkStatic && (staticOccluded(i, viewPos) || dynamicOccluded(i, p))) return -1.0;
     float best = matteSupport(i, uv);
     if (tol <= 0.0 || best >= 0.5) return best;
     vec2 r = tol * uIntrinsics[i].xy / -viewPos.z;
