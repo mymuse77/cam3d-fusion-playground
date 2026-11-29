@@ -21,6 +21,8 @@ export class CameraScheduler {
     this.logicalCameras = [];
     this.slotMap = [];
     this.activeIds = new Set();
+    // 槽位与相机的对应关系每次重排后回调：各槽位的深度图必须随之重绘，否则遮挡判定会用到别的相机的深度
+    this.onSlotsChanged = null;
 
     this._frustum = new THREE.Frustum();
     this._projScreenMatrix = new THREE.Matrix4();
@@ -213,6 +215,7 @@ export class CameraScheduler {
       this.projectorMgr.setCalibration(slotIdx, item.intrinsics, item.distortion, item.colorAdjust, item.colorGain);
     });
 
+    this.onSlotsChanged?.();
     return true;
   }
 

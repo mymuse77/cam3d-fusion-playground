@@ -18,3 +18,4 @@ public/demo-epfl-terrace/
 .tmp_epfl/
 public/demo-nvidia-w16/
 .tmp_nvidia_w16/
+.tmp_eval/

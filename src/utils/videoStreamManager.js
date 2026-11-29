@@ -108,9 +108,11 @@ export class VideoStreamManager {
     this.onTextureChange = onTextureChange;
     this.onStatus = onStatus;
     this.entries = new Map();
-    this.foregroundMode = 'billboard'; // 'billboard' | 'freeview' | 'avatar3d' | 'raw' | 'clean_bg'
+    this.foregroundMode = 'billboard'; // 'billboard' | 'freeview' | 'hybrid' | 'avatar3d' | 'raw' | 'clean_bg'
     this.adaptiveBackgroundEnabled = true;
     this._visibilitySuspended = false;
+    this._maxAnisotropy = 1;
+    this.liveLatencyMs = 300; // 实时流缺少采集时间戳时，帧采集到呈现的假定延迟
 
     this._onVisibilityChange = () => {
       if (typeof document === 'undefined') return;
@@ -148,7 +150,7 @@ export class VideoStreamManager {
   }
 
   setForegroundMode(mode) {
-    if (!['billboard', 'freeview', 'avatar3d', 'raw', 'clean_bg'].includes(mode)) return;
+    if (!['billboard', 'freeview', 'hybrid', 'avatar3d', 'raw', 'clean_bg'].includes(mode)) return;
     this.foregroundMode = mode;
     for (const entry of this.entries.values()) {
       this._emitTexture(entry);
@@ -170,6 +172,13 @@ export class VideoStreamManager {
     };
   }
 
+  /**
+   * 背景底图各向异性过滤级别（渲染器上限）；无渲染器的环境保持默认 1
+   */
+  setMaxAnisotropy(n) {
+    this._maxAnisotropy = n;
+  }
+
   getBackgroundTexture(camId) {
     return this.entries.get(camId)?.bgTexture || null;
   }
@@ -178,9 +187,10 @@ export class VideoStreamManager {
     if (entry.bgTexture) entry.bgTexture.dispose();
     const tex = sourceEl instanceof HTMLCanvasElement ? new THREE.CanvasTexture(sourceEl) : new THREE.Texture(sourceEl);
     tex.colorSpace = THREE.SRGBColorSpace;
-    tex.minFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
-    tex.generateMipmaps = false;
+    tex.generateMipmaps = true;
+    tex.anisotropy = this._maxAnisotropy;
     tex.needsUpdate = true;
     entry.bgSourceEl = sourceEl;
     entry.bgTexture = tex;
@@ -441,11 +451,13 @@ export class VideoStreamManager {
     video.crossOrigin = 'anonymous';
     video._mediaTime = null;
     video._mediaPerfMs = 0;
+    video._captureTime = undefined;
     if (typeof video.requestVideoFrameCallback === 'function') {
       const onFrame = (now, metadata) => {
         if (video._disposed) return;
         video._mediaTime = metadata.mediaTime;
         video._mediaPerfMs = now;
+        video._captureTime = metadata.captureTime;
         video.requestVideoFrameCallback(onFrame);
       };
       video.requestVideoFrameCallback(onFrame);
@@ -571,6 +583,24 @@ export class VideoStreamManager {
       ) {
         return this._readVideoClock(entry.video, nowMs);
       }
+    }
+    return null;
+  }
+
+  /**
+   * 主帧时钟：media = 主 MP4 媒体时间（秒）；epoch = 当前呈现帧的采集时刻（Unix 毫秒），
+   * 取首个正在播放的实时流，优先用 requestVideoFrameCallback 的 captureTime，缺失时用"当前时间 - liveLatencyMs"
+   * @returns {number|null}
+   */
+  getMasterFrameClock(clock, nowMs = typeof performance !== 'undefined' ? performance.now() : 0) {
+    if (clock !== 'epoch') return this.getMasterMp4Time(nowMs);
+    for (const entry of this.entries.values()) {
+      if (entry.type === 'mp4' || entry.type === 'canvas' || !entry.video || entry.suspended || entry.video.paused || entry.video.readyState < 2) continue;
+      const v = entry.video;
+      if (v._captureTime !== undefined && v._captureTime !== null) {
+        return performance.timeOrigin + v._captureTime + (nowMs - v._mediaPerfMs);
+      }
+      return Date.now() - this.liveLatencyMs;
     }
     return null;
   }

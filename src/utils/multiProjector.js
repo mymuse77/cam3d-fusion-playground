@@ -52,6 +52,8 @@ export class MultiProjectorManager {
       uIntrinsics: { value: Array.from({ length: MAX_CAMS }, () => new THREE.Vector4(1, 1, 0.5, 0.5)) },
       uDistortion: { value: Array.from({ length: MAX_CAMS }, () => new THREE.Vector4(0, 0, 0, 0)) },
       uColorAdjust: { value: Array.from({ length: MAX_CAMS }, () => new THREE.Vector4(0, 1, 1, 0)) },
+      uImageSize: { value: Array.from({ length: MAX_CAMS }, () => new THREE.Vector2(1, 1)) },
+      uBlendSharpness: { value: 0.25 },
       uColorGain: { value: Array.from({ length: MAX_CAMS }, () => new THREE.Vector3(1, 1, 1)) },
       uOpacity: { value: 0.9 },
       uFeather: { value: 0.05 },
@@ -87,6 +89,7 @@ export class MultiProjectorManager {
       0.0
     );
     this.sharedUniforms.uColorGain.value[slotIdx].fromArray(colorGain);
+    this.sharedUniforms.uImageSize.value[slotIdx].set(intr.width, intr.height);
   }
 
   /**

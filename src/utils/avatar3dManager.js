@@ -14,8 +14,8 @@ function normalizeAngleDiff(a) {
 }
 
 /**
- * 3D 立体数字替身管理器（方向 B / 混合增强模式）：
- * 根据 3D 轨迹（外部真值/AI 轨迹，或纯视觉立牌反投影轨迹）在真实 3D 坐标驱动：
+ * 3D 立体数字替身呈现器（方向 B / 自适应融合的远视角替身）：
+ * 只负责按传入的 3D 轨迹列表在真实 3D 坐标驱动（轨迹来源、标签与光环由调用方处理）：
  * - 普通工人（安全帽 + 工装 + 行走摆臂迈腿骨骼动画）
  * - 人形机器人（FourierGR1T2 风格黑钛金属机身 + 青色发光面罩 + 关节步态）
  * - AGV 搬运车（工业黄低矮底盘 + 激光雷达防撞条 + 警示灯）
@@ -29,12 +29,7 @@ export class Avatar3DManager {
     this.visible = false;
     this.group.visible = false;
 
-    this._externalTracks = null;
-    this._entities = new Map(); // key -> { root, cls, limbs, prevX, prevZ, yaw, walkPhase, lastSeenMs }
-    this._labelTexCache = new Map();
-
-    this._ringGeo = new THREE.RingGeometry(0.32, 0.42, 32);
-    this._ringGeo.rotateX(-Math.PI / 2);
+    this._entities = new Map(); // key -> { root, cls, limbs, materials, opacity, prevX, prevZ, yaw, walkPhase, lastSeenMs }
   }
 
   setVisible(visible) {
@@ -42,13 +37,7 @@ export class Avatar3DManager {
     this.group.visible = visible;
   }
 
-  setExternalTracks(tracksData) {
-    this._externalTracks = tracksData;
-    this._clearEntities();
-  }
-
   clear() {
-    this._externalTracks = null;
     this._clearEntities();
   }
 
@@ -57,42 +46,6 @@ export class Avatar3DManager {
       this.group.remove(ent.root);
     }
     this._entities.clear();
-  }
-
-  _getLabelTexture(cls, idLabel) {
-    const key = `${cls}_${idLabel}`;
-    if (this._labelTexCache.has(key)) return this._labelTexCache.get(key);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = 220;
-    canvas.height = 56;
-    const ctx = canvas.getContext('2d');
-
-    const style =
-      cls === 'robot'
-        ? { bg: 'rgba(234, 88, 12, 0.90)', border: '#fdba74', text: `机器人 #${idLabel}` }
-        : cls === 'agv'
-          ? { bg: 'rgba(101, 163, 13, 0.90)', border: '#d9f99d', text: `AGV #${idLabel}` }
-          : { bg: 'rgba(2, 132, 199, 0.90)', border: '#7dd3fc', text: `工人 #${idLabel}` };
-
-    ctx.fillStyle = style.bg;
-    ctx.strokeStyle = style.border;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.roundRect(6, 6, 208, 44, 12);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 26px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(style.text, 110, 29);
-
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    this._labelTexCache.set(key, tex);
-    return tex;
   }
 
   _stdMat(color, rough = 0.65, metal = 0.08, emissive = 0x000000, emissiveIntensity = 0.0) {
@@ -281,7 +234,7 @@ export class Avatar3DManager {
     return { body, limbs: null, baseHeight: 0.36 };
   }
 
-  _getOrCreateEntity(key, cls, idLabel, x, y, z) {
+  _getOrCreateEntity(key, cls, idLabel, x, y, z, nowMs) {
     let ent = this._entities.get(key);
     if (ent) return ent;
 
@@ -297,32 +250,8 @@ export class Avatar3DManager {
           : this._buildWorkerAvatar(numId);
 
     root.add(built.body);
-
-    const ringColor = cls === 'robot' ? 0xf97316 : cls === 'agv' ? 0xa3e635 : 0x38bdf8;
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: ringColor,
-      transparent: true,
-      opacity: 0.85,
-      side: THREE.DoubleSide,
-      depthWrite: false
-    });
-    ringMat.userData.skipProjection = true;
-    const ring = new THREE.Mesh(this._ringGeo, ringMat);
-    ring.position.y = 0.025;
-    const rScale = cls === 'agv' ? 1.55 : 1.0;
-    ring.scale.set(rScale, 1, rScale);
-    root.add(ring);
-
-    const labelMat = new THREE.SpriteMaterial({
-      map: this._getLabelTexture(cls, idLabel),
-      transparent: true,
-      depthTest: false,
-      depthWrite: false
-    });
-    const label = new THREE.Sprite(labelMat);
-    label.scale.set(1.15, 0.30, 1);
-    label.position.y = built.baseHeight + 0.28;
-    root.add(label);
+    const materials = new Set();
+    built.body.traverse((o) => o.isMesh && materials.add(o.material));
 
     root.position.set(x, y, z);
     this.group.add(root);
@@ -332,68 +261,54 @@ export class Avatar3DManager {
       body: built.body,
       limbs: built.limbs,
       baseHeight: built.baseHeight,
-      label,
+      materials: [...materials],
+      opacity: 1,
       cls,
       prevX: x,
       prevZ: z,
       yaw: 0,
       walkPhase: (numId % 7) * 0.9,
-      lastSeenMs: performance.now()
+      lastSeenMs: nowMs
     };
     this._entities.set(key, ent);
     return ent;
   }
 
-  update(dt, nowMs, streamMgr, fallbackBillboardTracks = []) {
+  _applyOpacity(ent, opacity) {
+    const a = opacity < 0.999 ? Math.max(opacity, 0) : 1;
+    if (a === ent.opacity) return;
+    const toggled = (ent.opacity < 1) !== (a < 1);
+    ent.opacity = a;
+    for (const m of ent.materials) {
+      m.opacity = a;
+      m.transparent = a < 1;
+      m.depthWrite = true;
+      if (toggled) m.needsUpdate = true;
+    }
+  }
+
+  /**
+   * @param {number} dt 帧间隔（秒）
+   * @param {number} nowMs
+   * @param {Array<{id, cls, x, y, z, height, yaw?, hits?}>} tracks yaw 为 three.js 约定的朝向（弧度），目标几乎不动时用作朝向
+   * @param {((track) => number)|null} opacityOf 每个目标的替身不透明度 0..1，null 表示全部不透明
+   */
+  update(dt, nowMs, tracks, opacityOf = null) {
     if (!this.visible) return;
 
     const items = [];
-    const ext = this._externalTracks;
-    if (ext?.frames?.length) {
-      const masterTime = streamMgr.getMasterMp4Time?.();
-      if (masterTime !== null && masterTime !== undefined) {
-        const fps = ext.fps || 15;
-        const fFloat = (masterTime % (ext.duration || 20)) * fps;
-        const idx0 = Math.floor(fFloat) % ext.frames.length;
-        const idx1 = (idx0 + 1) % ext.frames.length;
-        const frac = fFloat - Math.floor(fFloat);
-        const list0 = ext.frames[idx0] || [];
-        const list1 = ext.frames[idx1] || [];
-        const map1 = new Map(list1.map((o) => [o.id, o]));
-
-        for (const o0 of list0) {
-          const o1 = map1.get(o0.id);
-          const x = o1 ? o0.p[0] + (o1.p[0] - o0.p[0]) * frac : o0.p[0];
-          const y = o1 ? o0.p[1] + (o1.p[1] - o0.p[1]) * frac : o0.p[1];
-          const z = o1 ? o0.p[2] + (o1.p[2] - o0.p[2]) * frac : o0.p[2];
-          // NVIDIA Z-Up yaw -> Three.js Y-Up yaw (+Z_three forward)
-          const gtYaw = (o0.yaw ?? 0) + Math.PI * 0.5;
-          items.push({
-            key: `${o0.cls}_${o0.id}`,
-            id: o0.id,
-            cls: o0.cls,
-            x,
-            y,
-            z,
-            height: o0.s?.[1] || 1.7,
-            gtYaw
-          });
-        }
-      }
-    } else {
-      // 无外部轨迹的场景（如 Blender 套组 / EPFL Terrace）：直接由视觉前景 3D 轨迹驱动 3D 工人替身
-      fallbackBillboardTracks.forEach((tr, idx) => {
-        if ((tr.hits ?? 0) < 2) return;
-        items.push({
-          key: `vis_${idx}`,
-          id: idx + 1,
-          cls: 'person',
-          x: tr.x,
-          y: tr.y,
-          z: tr.z,
-          height: tr.height || 1.7,
-          gtYaw: null
-        });
+    for (const tr of tracks) {
+      if ((tr.hits ?? 2) < 2) continue;
+      items.push({
+        key: `${tr.cls}_${tr.id}`,
+        id: tr.id,
+        cls: tr.cls,
+        x: tr.x,
+        y: tr.y,
+        z: tr.z,
+        height: tr.height || 1.7,
+        gtYaw: tr.yaw ?? null,
+        opacity: opacityOf ? opacityOf(tr) : 1
       });
     }
 
@@ -402,9 +317,10 @@ export class Avatar3DManager {
 
     for (const it of items) {
       activeKeys.add(it.key);
-      const ent = this._getOrCreateEntity(it.key, it.cls, it.id, it.x, it.y, it.z);
-      ent.root.visible = true;
+      const ent = this._getOrCreateEntity(it.key, it.cls, it.id, it.x, it.y, it.z, nowMs);
       ent.lastSeenMs = nowMs;
+      ent.root.visible = it.opacity > 0.01;
+      this._applyOpacity(ent, it.opacity);
 
       const vx = (it.x - ent.prevX) / safeDt;
       const vz = (it.z - ent.prevZ) / safeDt;
@@ -418,7 +334,6 @@ export class Avatar3DManager {
       if (ent.cls !== 'agv' && ent.baseHeight > 0.5) {
         const sc = THREE.MathUtils.clamp(it.height / ent.baseHeight, 0.82, 1.18);
         ent.body.scale.setScalar(sc);
-        ent.label.position.y = ent.baseHeight * sc + 0.28;
       }
 
       // 速度足够大时面向真实前进方向，静止时平滑对齐真值朝向
@@ -457,8 +372,5 @@ export class Avatar3DManager {
 
   dispose() {
     this._clearEntities();
-    this._ringGeo.dispose();
-    for (const tex of this._labelTexCache.values()) tex.dispose();
-    this._labelTexCache.clear();
   }
 }

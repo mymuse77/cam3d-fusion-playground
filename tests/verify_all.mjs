@@ -9,9 +9,12 @@ import { MultiProjectorManager } from '../src/utils/multiProjector.js';
 import { PTZController } from '../src/utils/ptzController.js';
 import { Geofence3D, TargetVisualManager } from '../src/utils/geofenceAndVisuals.js';
 import { VideoStreamManager, computeClockSyncAction, updateAdaptiveBackgroundRgba } from '../src/utils/videoStreamManager.js';
-import { extractForegroundBlobsFromRgba, sampleBoxAppearance, smoothValueAdaptive, computeMaskAtlasTiles } from '../src/utils/videoBillboard.js';
-import { resolveCardPose, selectPrimaryCamera } from '../src/utils/freeViewpointFusion.js';
+import { extractForegroundBlobsFromRgba, sampleBoxAppearance, smoothValueAdaptive, computeMaskAtlasTiles, extendClippedCrop } from '../src/utils/videoBillboard.js';
+import { resolveCardPose, selectPrimaryCamera, selectPresentation, presentationVideoWeight } from '../src/utils/freeViewpointFusion.js';
 import { extractOccupancyPeaks, prunePhantomPeaks } from '../src/utils/occupancyLocator.js';
+import { RecordedTrackTimeline, LiveTrackTimeline } from '../src/utils/trackTimeline.js';
+import { decodeMaskRle, LiveMaskAtlas } from '../src/utils/liveMaskAtlas.js';
+import { trackObjectFromProtocol } from '../src/utils/aiStreamClient.js';
 import { solveColorGains } from '../src/utils/autoColorMatcher.js';
 import { solveCameraPnP } from '../src/utils/webCalibrator.js';
 
@@ -726,4 +729,165 @@ if (typeof globalThis.document === 'undefined') {
   assert.ok(res.pointErrorsPx[7] > 70, `外点应暴露高误差以便界面标红提示，实际: ${res.pointErrorsPx[7]}`);
 
   console.log(`[PASS] 17. 实操工作台（相机开关与删除 + PnP 逐点误差回显 内点=${res.pointErrorsPx[0]}px / 外点=${res.pointErrorsPx[7]}px）`);
+}
+
+// ==========================================
+// 18. 立牌裁切框被画面边界截断时按预期包围盒延伸
+// ==========================================
+{
+  const full = extendClippedCrop([0.2, 0.3, 0.3, 0.7], [0.19, 0.28, 0.31, 0.72]);
+  assert.deepEqual(full.crop, [0.2, 0.3, 0.3, 0.7], '未触边的裁切框不应改变');
+  assert.equal(full.visibleFrac, 1);
+
+  const bottomClipped = extendClippedCrop([0.4, 0.0, 0.5, 0.5], [0.39, -0.3, 0.51, 0.52]);
+  assert.deepEqual(bottomClipped.crop, [0.4, -0.3, 0.5, 0.5], '底边触边应延伸到预期底边');
+  assert.ok(Math.abs(bottomClipped.visibleFrac - 0.5 / 0.8) < 1e-9, `visibleFrac 实际 ${bottomClipped.visibleFrac}`);
+
+  const touching = extendClippedCrop([0.0, 0.2, 0.1, 0.6], [0.02, 0.18, 0.11, 0.61]);
+  assert.deepEqual(touching.crop, [0.0, 0.2, 0.1, 0.6], '预期框未越过边界时触边的边保持不变');
+  assert.equal(touching.visibleFrac, 1);
+
+  console.log(`[PASS] 18. 立牌截断裁切延伸（底边截断可见比例 ${bottomClipped.visibleFrac.toFixed(3)}）`);
+}
+
+// ==========================================
+// 19. 自适应融合：视频 / 替身呈现状态机（滞回 + 最短切换间隔 + 交叉淡化）
+// ==========================================
+{
+  const T = 50;
+  assert.deepEqual(selectPresentation(30, true, undefined, 1000, T), { mode: 'video', switchMs: 1000, fresh: true });
+  assert.equal(selectPresentation(70, true, undefined, 1000, T).mode, 'avatar', '首帧角度过大应为替身');
+  assert.equal(selectPresentation(10, false, undefined, 1000, T).mode, 'avatar', '无相机首帧应为替身');
+
+  const video = { mode: 'video', switchMs: 1000, fresh: true };
+  assert.equal(selectPresentation(60, true, video, 1300, T), video, '未满 500 ms 不应切换');
+  const toAvatar = selectPresentation(60, true, video, 1500, T);
+  assert.deepEqual(toAvatar, { mode: 'avatar', switchMs: 1500, fresh: false });
+
+  assert.equal(selectPresentation(45, true, toAvatar, 3000, T), toAvatar, '滞回带内（T-10 .. T）不应回切视频');
+  assert.equal(selectPresentation(35, true, toAvatar, 1700, T), toAvatar, '未满 500 ms 不应回切');
+  assert.equal(selectPresentation(35, true, toAvatar, 2000, T).mode, 'video', '角度小于 T-10 且满 500 ms 应回切视频');
+
+  const lost = selectPresentation(10, false, { mode: 'video', switchMs: 1000, fresh: false }, 1100, T);
+  assert.deepEqual(lost, { mode: 'avatar', switchMs: 1100, fresh: false }, '相机丢失应立即切为替身');
+
+  assert.equal(presentationVideoWeight(video, 5000), 1);
+  assert.equal(presentationVideoWeight({ mode: 'avatar', switchMs: 1000, fresh: true }, 5000), 0);
+  assert.equal(presentationVideoWeight(toAvatar, 1500), 1);
+  assert.equal(presentationVideoWeight(toAvatar, 1625), 0.5);
+  assert.equal(presentationVideoWeight(toAvatar, 1750), 0);
+  assert.equal(presentationVideoWeight(toAvatar, 2000), 0);
+  let prev = 1;
+  for (let t = 1500; t <= 1750; t += 10) {
+    const w = presentationVideoWeight(toAvatar, t);
+    assert.ok(w <= prev + 1e-12, '淡出权重应单调下降');
+    prev = w;
+  }
+  assert.ok(Math.abs(presentationVideoWeight({ ...toAvatar, mode: 'video' }, 1625) - 0.5) < 1e-12);
+
+  console.log('[PASS] 19. 自适应融合呈现状态机（滞回 + 500 ms 间隔 + 250 ms 淡化 + 相机丢失立即切换）');
+}
+
+// ==========================================
+// 20. 录制轨迹时间线：取样与旧实现的索引完全一致（含回绕）
+// ==========================================
+{
+  const frames = Array.from({ length: 30 }, (_, i) => [{ id: 1, p: [i, 0, 0] }]);
+  const data = { fps: 15, duration: 2, frames };
+  const tl = new RecordedTrackTimeline(data);
+  for (const t of [0, 0.01, 0.5, 1.234, 1.99, 2.0, 2.5, 7.77]) {
+    const fFloat = (t % 2) * 15;
+    const idx0 = Math.floor(fFloat) % 30;
+    const idx1 = (idx0 + 1) % 30;
+    const b = tl.bracket(t);
+    assert.equal(b.list0, frames[idx0]);
+    assert.equal(b.list1, frames[idx1]);
+    assert.ok(Math.abs(b.frac - (fFloat - Math.floor(fFloat))) < 1e-12);
+  }
+  assert.equal(new RecordedTrackTimeline({ fps: 15, duration: 2, frames: [] }).bracket(1), null);
+  console.log('[PASS] 20. 录制轨迹时间线 bracket 与旧索引一致（含回绕）');
+}
+
+// ==========================================
+// 21. 实时轨迹时间线：插值 / 乱序 / 重复 / 外推 / 保持 / 失效 / 循环重启 / 窗口裁剪 / epoch 毫秒
+// ==========================================
+{
+  const mk = (x) => [{ id: 1, p: [x, 0, 0] }];
+  const tl = new LiveTrackTimeline();
+  assert.equal(tl.bracket(1), null, '空缓冲应返回 null');
+
+  tl.push(1.2, mk(2));
+  tl.push(1.0, mk(0)); // 乱序
+  tl.push(1.1, mk(1));
+  tl.push(1.1, mk(1.5)); // 重复帧替换
+  assert.deepEqual(tl.frames.map((f) => f.t), [1.0, 1.1, 1.2]);
+  let b = tl.bracket(1.05);
+  assert.ok(Math.abs(b.frac - 0.5) < 1e-9 && b.list0[0].p[0] === 0 && b.list1[0].p[0] === 1.5);
+  b = tl.bracket(1.2);
+  assert.ok(b.frac >= 0 && b.frac <= 1);
+
+  b = tl.bracket(1.2 + 0.2); // 外推
+  assert.ok(b.frac > 1 && b.list0[0].p[0] === 1.5 && b.list1[0].p[0] === 2, `外推 frac ${b.frac}`);
+  b = tl.bracket(1.2 + 0.6); // 保持
+  assert.ok(b.frac === 0 && b.list0 === b.list1 && b.list0[0].p[0] === 2);
+  assert.equal(tl.bracket(1.2 + 1.5), null, '超过失效时间应为 null');
+  assert.equal(tl.bracket(0.9), null, '早于最老帧应为 null');
+  assert.ok(Math.abs(tl.lagSec(1.5) - 0.3) < 1e-9);
+
+  tl.push(-0.9, mk(9)); // 比最新帧早 2 s 以上：循环重启，缓冲清空
+  assert.deepEqual(tl.frames.map((f) => f.t), [-0.9]);
+
+  const h = new LiveTrackTimeline({ horizonSec: 10 });
+  for (let t = 0; t <= 20; t += 1) h.push(t, mk(t));
+  assert.equal(h.frames[0].t, 10, '超出窗口的旧帧应被裁掉');
+
+  const ep = new LiveTrackTimeline();
+  ep.clock = 'epoch';
+  const base = 1_700_000_000_000;
+  ep.push(ep.clockToSec(base), mk(0));
+  ep.push(ep.clockToSec(base + 100), mk(1));
+  b = ep.bracket(ep.clockToSec(base + 50));
+  assert.ok(Math.abs(b.frac - 0.5) < 1e-6);
+
+  console.log('[PASS] 21. 实时轨迹时间线（插值 / 乱序 / 外推 / 保持 / 失效 / 重启 / 裁剪 / epoch）');
+}
+
+// ==========================================
+// 22. 掩膜行程解码与协议轨迹转换
+// ==========================================
+{
+  const m = decodeMaskRle([0, 3, 2, 1], 3, 2); // 前导 0 长游程交替：3 个 255，2 个 0，1 个 255... 总长 6
+  assert.deepEqual(Array.from(m), [255, 255, 255, 0, 0, 255]);
+  const m2 = decodeMaskRle([2, 2, 2], 3, 2);
+  assert.deepEqual(Array.from(m2), [0, 0, 255, 255, 0, 0]);
+  assert.equal(decodeMaskRle([6], 3, 2).every((v) => v === 0), true);
+  assert.equal(decodeMaskRle([0, 6], 3, 2).every((v) => v === 255), true);
+  assert.equal(m2.length, 6);
+
+  const o = trackObjectFromProtocol({ id: 7, cls: 'person', p: [1, 0, 2], s: [0.5, 1.7], yaw: 1.0, b: { cam: [0.1, 0.2, 0.3, 0.9] } });
+  assert.ok(Math.abs(o.yaw - (1.0 - Math.PI / 2)) < 1e-12);
+  assert.deepEqual(o.b.cam.map((v) => +v.toFixed(6)), [0.1, 0.1, 0.3, 0.8]);
+  assert.equal(o.id, 7);
+  console.log('[PASS] 22. 掩膜行程解码与协议轨迹转换（yaw - PI/2、框 v 翻转）');
+}
+
+// ==========================================
+// 23. 实时掩膜图集：取容差内最近的掩膜，无则不可用
+// ==========================================
+{
+  const atlas = new LiveMaskAtlas(['a', 'b', 'c'], [4, 2]);
+  assert.equal(atlas.getTile('a'), null, '尚无掩膜应不可用');
+  atlas.push('a', 1.00, [4, 2], [0, 8]); // 全白
+  atlas.push('a', 1.20, [4, 2], [8]); // 全黑
+  atlas.update(1.02);
+  assert.ok(atlas.getTile('a'), '容差内应可用');
+  assert.equal(atlas.getTile('b'), null);
+  const px = (x, y) => atlas.texture.image.data[(y * atlas._atlasW + x) * 4];
+  // 相机 a 在左上瓦片：顶行 = 数据最高行
+  assert.equal(px(0, atlas._atlasH - 1), 255);
+  atlas.update(1.19); // 最近的是全黑
+  assert.equal(px(0, atlas._atlasH - 1), 0);
+  atlas.update(1.6); // 超出 0.15 s 容差
+  assert.equal(atlas.getTile('a'), null);
+  console.log('[PASS] 23. 实时掩膜图集（最近帧选取 + 容差外不可用）');
 }

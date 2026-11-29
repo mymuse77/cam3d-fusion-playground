@@ -1,5 +1,29 @@
 import * as THREE from 'three';
+import { projectCameraPointToPixel } from './bboxProjector.js';
 import { computeClockSyncAction } from './videoStreamManager.js';
+
+const CROP_BORDER_EPS = 0.004;
+const MIN_VISIBLE_FRAC = 0.35;
+// 可见比例不低于此值视为拍到了完整目标：只要存在这样的相机，就不采用被画面边界截断的视角
+const COMPLETE_VISIBLE_FRAC = 0.85;
+
+/**
+ * 纯算法：被源相机画面边界截断的裁切框，按目标在该相机中的预期包围盒向外延伸
+ * 裁切框格式 [uMin, vMinGL, uMax, vMaxGL]（归一化，v 向上）；贴近画面边界（<= 0.004）的边视为被截断，
+ * 若预期包围盒在该边上更靠外则延伸到预期边缘（可超出 [0,1]）。visibleFrac = 原裁切面积 / 延伸后面积
+ * @param {number[]} crop
+ * @param {number[]} expected 目标直立包围盒在该相机中的预期裁切框（同格式，可超出 [0,1]）
+ * @returns {{crop: number[], visibleFrac: number}}
+ */
+export function extendClippedCrop(crop, expected) {
+  const ext = [...crop];
+  if (crop[0] <= CROP_BORDER_EPS && expected[0] < crop[0]) ext[0] = expected[0];
+  if (crop[1] <= CROP_BORDER_EPS && expected[1] < crop[1]) ext[1] = expected[1];
+  if (crop[2] >= 1 - CROP_BORDER_EPS && expected[2] > crop[2]) ext[2] = expected[2];
+  if (crop[3] >= 1 - CROP_BORDER_EPS && expected[3] > crop[3]) ext[3] = expected[3];
+  const area = (c) => Math.max(1e-6, c[2] - c[0]) * Math.max(1e-6, c[3] - c[1]);
+  return { crop: ext, visibleFrac: Math.min(1, area(crop) / area(ext)) };
+}
 
 const DET_W = 240;
 const DET_H = 135;
@@ -265,7 +289,7 @@ const BILLBOARD_FRAG = `
   // 连续软化前景置信度：用 smoothstep 替代所有二值阴影分支，彻底消除压缩噪点引起的 30Hz 闪烁与狗啃锯齿
   float evalFgConfidence(vec2 uv, vec2 localUv) {
     vec3 fg = texture2D(uCamVideoTex, uv).rgb;
-    vec3 rawBg = texture2D(uCamBgTex, uv).rgb;
+    vec3 rawBg = textureLod(uCamBgTex, uv, 0.0).rgb;
     vec3 bg = clamp(pow(max(rawBg, vec3(0.0)), vec3(1.0 / 2.2)) * uExposureGain, 0.0, 1.0);
 
     float maxDiff = max(abs(fg.r - bg.r), max(abs(fg.g - bg.g), abs(fg.b - bg.b)));
@@ -290,15 +314,19 @@ const BILLBOARD_FRAG = `
 
   // 合并差分与 AI 语义掩膜：AI 掩膜确认的人体区直接 100% 实心保底，外圈用背景差分柔边
   float evalCombinedAlpha(vec2 uv, vec2 localUv) {
-    float c = evalFgConfidence(uv, localUv);
-    if (uHasMaskAtlas > 0.5) {
-      vec2 atlasUV = uMaskTile.xy + uv * uMaskTile.zw;
-      float aiMask = texture2D(uMaskAtlasTex, atlasUV).g;
-      float aiSolid = smoothstep(0.28, 0.58, aiMask);
-      float outerGate = smoothstep(0.12, 0.45, aiMask);
-      return max(aiSolid, outerGate * c * 0.85);
+    // 裁切框被延伸到画面之外时，画面外没有像素：不画（避免边界像素被拉伸涂抹）
+    float result = 0.0;
+    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+      result = evalFgConfidence(uv, localUv);
+      if (uHasMaskAtlas > 0.5) {
+        vec2 atlasUV = uMaskTile.xy + uv * uMaskTile.zw;
+        float aiMask = texture2D(uMaskAtlasTex, atlasUV).g;
+        float aiSolid = smoothstep(0.28, 0.58, aiMask);
+        float outerGate = smoothstep(0.12, 0.45, aiMask);
+        result = max(aiSolid, outerGate * result * 0.85);
+      }
     }
-    return c;
+    return result;
   }
 
   void main() {
@@ -306,7 +334,7 @@ const BILLBOARD_FRAG = `
     vec2 cropSpan = max(uCropRect.zw - uCropRect.xy, vec2(1e-4));
 
     vec3 fgSrgb = texture2D(uCamVideoTex, camUV).rgb;
-    vec3 rawBg = texture2D(uCamBgTex, camUV).rgb;
+    vec3 rawBg = textureLod(uCamBgTex, camUV, 0.0).rgb;
     vec3 bgSrgb = clamp(pow(max(rawBg, vec3(0.0)), vec3(1.0 / 2.2)) * uExposureGain, 0.0, 1.0);
 
     // 1. 1-texel 3x3 高斯抗锯齿采样（平滑视频像素阶梯锯齿并压制单像素噪点）
@@ -373,7 +401,9 @@ export class VideoBillboardManager {
 
     this._pool = [];
     this._tracks = [];
-    this._externalTracks = null;
+    this._externalTracks = null; // 轨迹时间线（RecordedTrackTimeline / LiveTrackTimeline）
+    this._liveMaskAtlas = null;
+    this.aiTimeOffsetSec = 0; // AI 结果相对视频帧时钟的补偿（秒）
     this._extCamChoice = new Map(); // objId -> { camId, lastSwitchMs }
     this._extSmooth = new Map(); // objId -> { rollZ, width, crop, camId, firstSeenMs }
     this._maskVideo = null;
@@ -413,8 +443,11 @@ export class VideoBillboardManager {
     }
   }
 
-  setExternalTracks(tracksData) {
-    this._externalTracks = tracksData;
+  /**
+   * @param {{clock:string, clockToSec:Function, bracket:Function}|null} timeline
+   */
+  setExternalTracks(timeline) {
+    this._externalTracks = timeline;
     this._extCamChoice.clear();
     this._extSmooth.clear();
     this._tracks = [];
@@ -446,6 +479,13 @@ export class VideoBillboardManager {
     this._maskCamTiles = computeMaskAtlasTiles(camOrder, grid);
   }
 
+  /**
+   * 实时 AI 掩膜图集；设置后 getMaskTile 取实时瓦片，syncMaskClock 驱动图集按时钟取帧
+   */
+  setLiveMaskAtlas(atlas) {
+    this._liveMaskAtlas = atlas;
+  }
+
   _disposeMaskAtlas() {
     if (this._maskVideo) {
       this._maskVideo.pause();
@@ -463,6 +503,7 @@ export class VideoBillboardManager {
   clear() {
     this._tracks = [];
     this._externalTracks = null;
+    this._liveMaskAtlas = null;
     this._extCamChoice.clear();
     this._extSmooth.clear();
     this._disposeMaskAtlas();
@@ -524,25 +565,49 @@ export class VideoBillboardManager {
   }
 
   /**
+   * 目标直立包围盒（8 个角点）在该相机中的预期裁切框 [uMin, vMinGL, uMax, vMaxGL]；不裁剪到画面内，角点落到相机背后则返回 null
+   */
+  _expectedCropBox(camItem, x, y, z, r, worldH) {
+    let u0 = Infinity;
+    let u1 = -Infinity;
+    let v0 = Infinity;
+    let v1 = -Infinity;
+    const intr = camItem.intrinsics;
+    for (const dx of [-r, r]) {
+      for (const dy of [0, worldH]) {
+        for (const dz of [-r, r]) {
+          this._tmpHitA.set(x + dx, y + dy, z + dz).applyMatrix4(camItem.camera.matrixWorldInverse);
+          const px = projectCameraPointToPixel(this._tmpHitA, intr, camItem.distortion, false);
+          if (!px) return null;
+          u0 = Math.min(u0, px.u);
+          u1 = Math.max(u1, px.u);
+          v0 = Math.min(v0, px.v);
+          v1 = Math.max(v1, px.v);
+        }
+      }
+    }
+    const w = intr.width || 1280;
+    const h = intr.height || 720;
+    return [u0 / w, 1 - v1 / h, u1 / w, 1 - v0 / h];
+  }
+
+  /**
    * 外部高精度 3D 轨迹模式（如 AI 3D 检测器 / NVIDIA ground_truth）：
    * 毫米级 3D 精确落位 + 完整全身 2D 裁切 + 区分普通工人 / 人形机器人 / AGV
    */
   _updateFromExternalTracks(nowMs, logicalCameras, streamMgr) {
-    const ext = this._externalTracks;
-    const frames = ext?.frames;
-    if (!frames || !frames.length) return;
+    const timeline = this._externalTracks;
+    if (!timeline) return;
 
-    const masterTime = streamMgr.getMasterMp4Time?.();
-    if (masterTime === null || masterTime === undefined) return;
+    const clockT = streamMgr.getMasterFrameClock?.(timeline.clock, performance.now());
+    if (clockT === null || clockT === undefined) return;
 
-    const fps = ext.fps || 15;
-    const fFloat = (masterTime % (ext.duration || 20)) * fps;
-    const idx0 = Math.floor(fFloat) % frames.length;
-    const idx1 = (idx0 + 1) % frames.length;
-    const frac = fFloat - Math.floor(fFloat);
-
-    const list0 = frames[idx0] || [];
-    const list1 = frames[idx1] || [];
+    const bracket = timeline.bracket(timeline.clockToSec(clockT) + this.aiTimeOffsetSec);
+    if (!bracket) {
+      this._tracks = [];
+      return;
+    }
+    const { list0, list1, frac } = bracket;
     const map1 = new Map(list1.map((o) => [o.id, o]));
 
     const camMap = new Map(logicalCameras.map((c) => [c.id, c]));
@@ -556,7 +621,7 @@ export class VideoBillboardManager {
       const worldH = Math.max(0.35, o0.s[1]);
 
       // 在当前活跃且正在播放的相机中，优选低俯角、全身完整可见的裁切视角
-      const candidates = [];
+      let candidates = [];
       for (const [camId, crop0] of Object.entries(o0.b || {})) {
         const camItem = camMap.get(camId);
         if (!camItem) continue;
@@ -573,8 +638,13 @@ export class VideoBillboardManager {
             ]
           : crop0;
 
-        const cropW = Math.max(0.005, crop[2] - crop[0]);
-        const cropH = Math.max(0.005, crop[3] - crop[1]);
+        const expectedBox = this._expectedCropBox(camItem, x, y, z, (o0.s[0] || 0.6) * 0.5, worldH);
+        if (!expectedBox) continue;
+        const { crop: extCrop, visibleFrac } = extendClippedCrop(crop, expectedBox);
+        if (visibleFrac < MIN_VISIBLE_FRAC) continue;
+
+        const cropW = Math.max(0.005, extCrop[2] - extCrop[0]);
+        const cropH = Math.max(0.005, extCrop[3] - extCrop[1]);
         const fullW = camItem.intrinsics.width || 1280;
         const fullH = camItem.intrinsics.height || 720;
         const cropAspect = (cropW * fullW) / Math.max(1, cropH * fullH);
@@ -611,20 +681,24 @@ export class VideoBillboardManager {
 
         // 偏向全身裁切更高的视角（避开被托盘遮掉一半腿的视角）
         const sizeBonus = 1.0 / Math.max(0.12, Math.sqrt(cropH));
-        const viewCost = distToCam * pitchPenalty * leanPenalty * sizeBonus;
+        const viewCost = distToCam * pitchPenalty * leanPenalty * sizeBonus * (1 + 3 * (1 - visibleFrac));
 
         candidates.push({
           camId,
-          crop,
+          crop: extCrop,
           cropAspect,
           leanRad,
           viewCost,
+          visibleFrac,
           pair,
           colorAdjust: camItem.colorAdjust
         });
       }
 
       if (!candidates.length) continue;
+      if (candidates.some((c) => c.visibleFrac >= COMPLETE_VISIBLE_FRAC)) {
+        candidates = candidates.filter((c) => c.visibleFrac >= COMPLETE_VISIBLE_FRAC);
+      }
       candidates.sort((a, b) => a.viewCost - b.viewCost);
 
       // 900ms 相机源滞回锁定，防止在多镜重叠区来回切视角闪烁
@@ -675,6 +749,7 @@ export class VideoBillboardManager {
       nextTracks.push({
         id: o0.id,
         cls: o0.cls,
+        yaw: (o0.yaw ?? 0) + Math.PI * 0.5,
         exactTrack: true,
         rollZ,
         camId: chosen.camId,
@@ -708,6 +783,14 @@ export class VideoBillboardManager {
    * 使用 PLL 平滑倍速锁相环将离线 AI 掩膜视频时钟锁定在主视频时钟 ±20ms 内（兼容所有带掩膜数据集）
    */
   syncMaskClock(nowMs, streamMgr) {
+    if (this._liveMaskAtlas) {
+      const timeline = this._externalTracks;
+      const clockT = timeline ? streamMgr.getMasterFrameClock?.(timeline.clock, nowMs) : null;
+      if (clockT !== null && clockT !== undefined) {
+        this._liveMaskAtlas.update(timeline.clockToSec(clockT) + this.aiTimeOffsetSec);
+      }
+      return;
+    }
     if (
       !this._maskVideo ||
       this._maskVideo.readyState < 2 ||
@@ -750,6 +833,7 @@ export class VideoBillboardManager {
    * 指定相机在离线 AI 分割掩膜图集中的纹理与瓦片区域；无图集或尚未就绪时返回 null
    */
   getMaskTile(camId) {
+    if (this._liveMaskAtlas) return this._liveMaskAtlas.getTile(camId);
     const tile = this._maskCamTiles.get(camId);
     if (!tile || !this._maskTexture || !this._maskVideo || this._maskVideo.readyState < 2) return null;
     return { texture: this._maskTexture, tile };
@@ -823,10 +907,10 @@ export class VideoBillboardManager {
       u.uHasExactTrack.value = tr.exactTrack ? 1.0 : 0.0;
       u.uFadeOpacity.value = fadeIn * fadeOut;
 
-      const tile = tr.camId ? this._maskCamTiles.get(tr.camId) : null;
-      if (tile && this._maskTexture && this._maskVideo && this._maskVideo.readyState >= 2) {
-        u.uMaskAtlasTex.value = this._maskTexture;
-        u.uMaskTile.value.set(tile[0], tile[1], tile[2], tile[3]);
+      const maskTile = tr.camId ? this.getMaskTile(tr.camId) : null;
+      if (maskTile) {
+        u.uMaskAtlasTex.value = maskTile.texture;
+        u.uMaskTile.value.set(maskTile.tile[0], maskTile.tile[1], maskTile.tile[2], maskTile.tile[3]);
         u.uHasMaskAtlas.value = 1.0;
       } else {
         u.uMaskAtlasTex.value = this._emptyMaskTex;

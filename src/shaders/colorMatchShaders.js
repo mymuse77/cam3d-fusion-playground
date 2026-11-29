@@ -48,7 +48,7 @@ ${GLSL_STATIC_OCCLUDED}
       return;
     }
     // 背景底图为 sRGB 色彩空间纹理，采样结果已是线性
-    vec3 c = applyColorAdjust(texture2D(uBg, uv).rgb, uColorAdjust[uSlot]);
+    vec3 c = applyColorAdjust(textureLod(uBg, uv, 0.0).rgb, uColorAdjust[uSlot]);
     gl_FragColor = vec4(pow(c, vec3(1.0 / 2.2)), 1.0);
   }
 `;

@@ -22,6 +22,8 @@ import { TargetBadges } from './utils/targetBadges.js';
 import { GroundGrid } from './utils/groundGrid.js';
 import { OccupancyLocator } from './utils/occupancyLocator.js';
 import { AutoColorMatcher } from './utils/autoColorMatcher.js';
+import { RecordedTrackTimeline } from './utils/trackTimeline.js';
+import { AiStreamClient } from './utils/aiStreamClient.js';
 import { mountWebCalibratorModal } from './utils/webCalibrator.js';
 import { createTestCanvasTexture, generateMockYoloDetections } from './utils/mockData.js';
 
@@ -116,6 +118,7 @@ const streamMgr = new VideoStreamManager({
     updateStatusBar(msg);
   }
 });
+streamMgr.setMaxAnisotropy(renderer.capabilities.getMaxAnisotropy());
 
 function injectSceneMaterials(root) {
   root.traverse((child) => {
@@ -154,6 +157,7 @@ document.getElementById('btn-undo-pt').onclick = () => pointPicker.undo();
 document.getElementById('btn-clear-pts').onclick = () => pointPicker.clear();
 
 const hiddenInDepthPass = [helperGroup, pointPicker.markerGroup, yoloVisualGroup, geofence.group, billboardMgr.group, badges.group];
+scheduler.onSlotsChanged = () => projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
 
 // ==========================================
 // 4. 配置加载与热重载机制
@@ -161,6 +165,31 @@ const hiddenInDepthPass = [helperGroup, pointPicker.markerGroup, yoloVisualGroup
 const bboxProjectors = new Map();
 const tracker3D = new MultiCamTracker3D({ personThreshold: 1.8 });
 let currentConfig = null;
+let aiClient = null;
+const aiStreamUrlField = { url: 'ws://localhost:8765', status: '未连接', lagMs: '-', offsetMs: 0 };
+
+function disposeAiClient() {
+  aiClient?.dispose();
+  aiClient = null;
+  billboardMgr.setLiveMaskAtlas(null);
+}
+
+/**
+ * 连接实时 AI 流：轨迹时间线立即挂到立牌管理器（缓冲为空时无目标），掩膜图集在 hello 到达后挂接
+ */
+function startAiClient(url) {
+  disposeAiClient();
+  billboardMgr.setExternalTracks(null);
+  aiClient = new AiStreamClient({
+    url,
+    onStatus: (msg) => updateStatusBar(msg),
+    onHello: (hello, client) => {
+      billboardMgr.setLiveMaskAtlas(client.maskAtlas);
+      updateStatusBar(`[AI 流] hello: 时钟=${hello.clock}，回放=${hello.replay}，相机 ${hello.cameras?.length ?? 0} 路`);
+    }
+  });
+  billboardMgr.setExternalTracks(aiClient.timeline);
+}
 let ptzItem = null;
 
 function refreshStreamCameraSelect(cameras) {
@@ -205,6 +234,7 @@ async function applyCamerasConfig(config) {
   freeViewMgr.clear();
   occupancyLocator.clear();
   colorMatcher.clear();
+  disposeAiClient();
   ptzItem = null;
 
   if (config.scene?.glbUrl) {
@@ -216,20 +246,25 @@ async function applyCamerasConfig(config) {
     }
   }
 
-  if (config.scene?.tracksUrl) {
-    fetch(config.scene.tracksUrl)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data && currentConfig === config) {
-          billboardMgr.setExternalTracks(data);
-          avatarMgr.setExternalTracks(data);
-        }
-      })
-      .catch(() => {});
-  }
+  const aiStreamUrl = new URLSearchParams(location.search).get('aiStream') || config.scene?.aiStreamUrl;
+  aiStreamUrlField.url = aiStreamUrl || aiStreamUrlField.url;
+  if (aiStreamUrl) {
+    startAiClient(aiStreamUrl);
+  } else {
+    if (config.scene?.tracksUrl) {
+      fetch(config.scene.tracksUrl)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && currentConfig === config) {
+            billboardMgr.setExternalTracks(new RecordedTrackTimeline(data));
+          }
+        })
+        .catch(() => {});
+    }
 
-  if (config.scene?.maskAtlasUrl) {
-    billboardMgr.setMaskAtlas(config.scene.maskAtlasUrl, config.scene.maskCamOrder, config.scene.maskAtlasGrid);
+    if (config.scene?.maskAtlasUrl) {
+      billboardMgr.setMaskAtlas(config.scene.maskAtlasUrl, config.scene.maskCamOrder, config.scene.maskAtlasGrid);
+    }
   }
 
   const colors = ['#00e5ff', '#ff9f1c', '#a855f7'];
@@ -295,7 +330,6 @@ async function applyCamerasConfig(config) {
   groundGrid.setCoverageCameras(scheduler.logicalCameras.map((item) => item.camera));
   scheduler.update(performance.now(), true);
   streamMgr.syncActiveCameras(scheduler.activeIds, performance.now());
-  projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
   updateStatusBar();
   refreshTuneCameraOptions();
   refreshStreamCameraSelect(scheduler.logicalCameras);
@@ -393,7 +427,6 @@ document.getElementById('btn-add-cam').onclick = () => {
   groundGrid.setCoverageCameras(scheduler.logicalCameras.map((item) => item.camera));
   scheduler.update(performance.now(), true);
   streamMgr.syncActiveCameras(scheduler.activeIds, performance.now());
-  projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
   refreshTuneCameraOptions();
   refreshStreamCameraSelect(scheduler.logicalCameras);
   selectActiveCamera(camId);
@@ -425,7 +458,6 @@ if (camEnabledToggle) {
     if (!targetId) return;
     scheduler.setCameraEnabled(targetId, e.target.checked);
     streamMgr.syncActiveCameras(scheduler.activeIds, performance.now());
-    projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
     updateStatusBar(`[${targetId}] 已${e.target.checked ? '启用' : '禁用'}投影`);
   };
 }
@@ -742,6 +774,8 @@ const state = {
   billboardThreshold: 0.095,
   enableOcclusion: true,
   enablePCF: true,
+  avatarTakeoverDeg: 50,
+  blendSharpness: projectorMgr.sharedUniforms.uBlendSharpness.value,
   depthBias: 0.0025,
   grazingThreshold: 0.12,
   opacity: 0.9,
@@ -764,6 +798,7 @@ const fgModeCtrl = f1
   .add(state, 'foregroundMode', {
     '动静分离 + 3D 视频立牌(AI增强)': 'billboard',
     '动静分离 + 多视角自由视点融合': 'freeview',
+    '动静分离 + 自适应融合（近相机真实视频 / 远视角替身）': 'hybrid',
     '动静分离 + 3D 立体数字替身': 'avatar3d',
     '原始视频直投 (含双影)': 'raw',
     '纯静态背景 (无前景)': 'clean_bg'
@@ -781,9 +816,9 @@ function applyForegroundMode(mode) {
   state.foregroundMode = mode;
   streamMgr.setForegroundMode(mode);
   billboardMgr.setVisible(mode === 'billboard');
-  avatarMgr.setVisible(mode === 'avatar3d');
-  freeViewMgr.setVisible(mode === 'freeview');
-  if (mode !== 'billboard' && mode !== 'freeview') badges.clear();
+  avatarMgr.setVisible(mode === 'avatar3d' || mode === 'hybrid');
+  freeViewMgr.setVisible(mode === 'freeview' || mode === 'hybrid');
+  if (mode !== 'billboard' && mode !== 'freeview' && mode !== 'hybrid' && mode !== 'avatar3d') badges.clear();
   if (foregroundModeSelect && foregroundModeSelect.value !== mode) {
     foregroundModeSelect.value = mode;
   }
@@ -795,6 +830,8 @@ if (foregroundModeSelect) {
 }
 applyForegroundMode(state.foregroundMode);
 f1.add(state, 'enableOcclusion').name('开启深度遮挡').onChange((v) => (projectorMgr.sharedUniforms.uEnableOcclusion.value = v));
+f1.add(state, 'avatarTakeoverDeg', 20, 90, 1).name('替身接管角度(°)');
+f1.add(state, 'blendSharpness', 0.25, 16, 0.25).name('重叠区择优锐度').onChange((v) => (projectorMgr.sharedUniforms.uBlendSharpness.value = v));
 f1.add(state, 'enablePCF').name('PCF 3×3 软边缘').onChange((v) => (projectorMgr.sharedUniforms.uEnablePCF.value = v));
 f1.add(state, 'depthBias', 0.0001, 0.02, 0.0002).name('深度偏移 Bias').onChange((v) => (projectorMgr.sharedUniforms.uDepthBias.value = v));
 f1.add(state, 'grazingThreshold', 0.0, 0.5, 0.02).name('掠射角淡出阈值').onChange((v) => (projectorMgr.sharedUniforms.uGrazingThreshold.value = v));
@@ -1016,6 +1053,32 @@ f3.add(state, 'ptzLatencyMs', 0, 1000, 50).name('视频延迟补偿(ms)').onChan
 });
 
 // 文件夹 4：大园区调度与 AI 业务闭环（练习 5 & 6）
+const f7 = gui.addFolder('练习 7：实时 AI 流');
+f7.add(aiStreamUrlField, 'url').name('AI 流地址 (ws://)');
+f7.add({ toggle: () => {
+  if (aiClient) {
+    disposeAiClient();
+    billboardMgr.setExternalTracks(null);
+    updateStatusBar('[AI 流] 已断开');
+  } else {
+    startAiClient(aiStreamUrlField.url.trim());
+  }
+} }, 'toggle').name('连接 / 断开');
+f7.add(aiStreamUrlField, 'offsetMs', -500, 500, 10).name('AI 时间偏移(ms)');
+const aiStatusCtrl = f7.add(aiStreamUrlField, 'status').name('状态').disable();
+const aiLagCtrl = f7.add(aiStreamUrlField, 'lagMs').name('结果延迟(ms)').disable();
+setInterval(() => {
+  const st = aiClient?.stats;
+  aiStreamUrlField.status = !aiClient
+    ? '未连接'
+    : st.connected
+      ? `已连接 轨迹 ${st.tracksPerSec}/s 掩膜 ${st.masksPerSec}/s`
+      : `重连中 (第 ${st.reconnects} 次)`;
+  aiStreamUrlField.lagMs = st && Number.isFinite(st.lagMs) ? st.lagMs.toFixed(0) : '-';
+  aiStatusCtrl.updateDisplay();
+  aiLagCtrl.updateDisplay();
+}, 500);
+
 const f5 = gui.addFolder('练习 5 & 6：30路调度与 AI 闭环');
 f5.add(state, 'stressTest30Cams').name('注入 27 路虚拟监控(共30路)').onChange((v) => {
   if (!v || scheduler.logicalCameras.length >= 30 || !scheduler.logicalCameras.length) return;
@@ -1033,7 +1096,6 @@ f5.add(state, 'stressTest30Cams').name('注入 27 路虚拟监控(共30路)').on
     });
   }
   scheduler.update(performance.now(), true);
-  projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
   updateStatusBar();
 });
 f5.add(state, 'enableMockYolo').name('开启模拟 YOLO 跨镜追踪').onChange((v) => {
@@ -1077,28 +1139,31 @@ function animate(now) {
   }
 
   controls.update();
+  if (evalPoseLock) {
+    mainCamera.position.copy(evalPoseLock.position);
+    mainCamera.quaternion.copy(evalPoseLock.quaternion);
+    mainCamera.updateMatrixWorld(true);
+  }
   streamMgr.update(elapsed, now);
+  billboardMgr.aiTimeOffsetSec = aiStreamUrlField.offsetMs / 1000;
+  if (aiClient) {
+    aiClient.tick(now, streamMgr.getMasterFrameClock(aiClient.timeline.clock, now));
+  }
   if (state.foregroundMode === 'billboard') {
     billboardMgr.update(now, scheduler.logicalCameras, bboxProjectors, streamMgr, mainCamera);
     badges.update(billboardMgr.tracks, { rings: true });
   } else if (state.foregroundMode === 'avatar3d') {
-    if (!avatarMgr._externalTracks) {
-      // 无外部真值轨迹时（如 Blender/EPFL 实景），静默运行视觉检测器为 3D 替身提供实时落脚点
-      if (now - billboardMgr._lastDetectMs >= 33) {
-        billboardMgr._lastDetectMs = now;
-        billboardMgr._detectAndCluster(now, scheduler.logicalCameras, bboxProjectors, streamMgr);
-      }
-    }
-    avatarMgr.update(dt, now, streamMgr, billboardMgr._tracks);
+    // 外部真值轨迹，或无外部轨迹时（Blender / EPFL 实景）由视觉检测器提供实时落脚点
+    let tracks = billboardMgr.updateTracks(now, scheduler.logicalCameras, bboxProjectors, streamMgr);
+    if (!billboardMgr.hasExternalTracks) tracks = tracks.map((tr, idx) => ({ ...tr, id: idx + 1, cls: 'person' }));
+    avatarMgr.update(dt, now, tracks);
+    badges.update(tracks, { rings: true });
   }
 
   // A. 视线焦点感知动态调度（仅槽位变更时重绘深度图，并联动流媒体休眠/恢复）
-  if (scheduler.update(now)) {
-    projectorMgr.renderAllDepthMaps(renderer, hiddenInDepthPass);
-    updateStatusBar();
-  }
+  if (scheduler.update(now)) updateStatusBar();
   colorMatcher.update(renderer, scheduler.slotMap, streamMgr, now);
-  if (state.foregroundMode === 'freeview') {
+  if (state.foregroundMode === 'freeview' || state.foregroundMode === 'hybrid') {
     // 自由视点融合依赖槽位与相机一一对应，须在调度器刷新槽位之后执行
     billboardMgr.syncMaskClock(now, streamMgr);
     let tracks;
@@ -1112,7 +1177,9 @@ function animate(now) {
         billboardMgr.detectFootObservations(scheduler.logicalCameras, bboxProjectors, streamMgr)
       );
     }
-    const placed = freeViewMgr.update(tracks, scheduler.slotMap, mainCamera, now);
+    const hybrid = state.foregroundMode === 'hybrid';
+    const placed = freeViewMgr.update(tracks, scheduler.slotMap, mainCamera, now, hybrid ? { avatarTakeoverDeg: state.avatarTakeoverDeg } : {});
+    if (hybrid) avatarMgr.update(dt, now, placed, (tr) => 1 - (freeViewMgr.videoWeights.get(tr.id) ?? 0));
     badges.update(placed, { rings: false });
   }
   if (frameCount % 30 === 0) {
@@ -1195,8 +1262,150 @@ function animate(now) {
     }
   }
 
+  if (evalCapture && evalCapture.due(now)) {
+    const job = evalCapture;
+    evalCapture = null;
+    const restore = job.probe ? applyCoverageProbe() : null;
+    renderer.render(scene, mainCamera);
+    restore?.();
+    job.resolve({
+      png: renderer.domElement.toDataURL('image/png'),
+      width: renderer.domElement.width,
+      height: renderer.domElement.height,
+      camTimes: readSlotMediaTimes()
+    });
+    if (job.probe) renderer.render(scene, mainCamera);
+    return;
+  }
+
   renderer.render(scene, mainCamera);
 }
+
+// ==========================================
+// 9. 开发态自动化接口（window.__fusion）：供 tools/eval 留出相机量化评估脚本驱动，生产构建不注册
+// ==========================================
+let evalPoseLock = null;
+let evalCapture = null;
+const coverageProbeTex = new THREE.DataTexture(new Uint8Array([255, 0, 255, 255]), 1, 1);
+coverageProbeTex.needsUpdate = true;
+
+/**
+ * 各激活槽位视频当前已呈现帧的媒体时间（秒）；没有 requestVideoFrameCallback 时退回 currentTime
+ */
+function readSlotMediaTimes() {
+  const times = {};
+  for (const item of scheduler.slotMap) {
+    const vid = streamMgr.getVideoElement(item.id);
+    if (!vid) continue;
+    times[item.id] = { mediaTime: vid._mediaTime ?? vid.currentTime, paused: vid.paused };
+  }
+  return times;
+}
+
+/**
+ * 覆盖度探针：把所有槽位的投影纹理临时换成纯品红并关闭调色，渲染结果中纯品红的像素即"被视频投影完全覆盖"。
+ * 返回恢复函数
+ */
+function applyCoverageProbe() {
+  const u = projectorMgr.sharedUniforms;
+  const saved = {
+    tex: u.uVideoTex.value.slice(),
+    isVideo: u.uIsVideoTex.value.slice(),
+    adjust: u.uColorAdjust.value.map((v) => v.clone()),
+    gain: u.uColorGain.value.map((v) => v.clone()),
+    opacity: u.uOpacity.value
+  };
+  for (let i = 0; i < MAX_CAMS; i++) {
+    u.uVideoTex.value[i] = coverageProbeTex;
+    u.uIsVideoTex.value[i] = 0.0;
+    u.uColorAdjust.value[i].set(0, 1, 1, 0);
+    u.uColorGain.value[i].set(1, 1, 1);
+  }
+  u.uOpacity.value = 1.0;
+  return () => {
+    for (let i = 0; i < MAX_CAMS; i++) {
+      u.uVideoTex.value[i] = saved.tex[i];
+      u.uIsVideoTex.value[i] = saved.isVideo[i];
+      u.uColorAdjust.value[i].copy(saved.adjust[i]);
+      u.uColorGain.value[i].copy(saved.gain[i]);
+    }
+    u.uOpacity.value = saved.opacity;
+  };
+}
+
+if (import.meta.env.DEV) {
+  window.__fusion = {
+    /** 相机池清单（含内参与畸变，评估脚本据此判断能否与原始画面逐像素对齐） */
+    cameras: () =>
+      scheduler.logicalCameras.map((item) => ({
+        id: item.id,
+        enabled: item.enabled !== false,
+        intrinsics: { ...item.intrinsics },
+        distortion: { ...item.distortion }
+      })),
+    /** 各相机流是否处于"正在播放且带静态底图"的可用状态，以及外部轨迹是否就绪 */
+    status: () => ({
+      slots: scheduler.slotMap.map((item) => item.id),
+      live: Object.fromEntries(
+        scheduler.logicalCameras.map((item) => {
+          const pair = streamMgr.getLiveForegroundPair(item.id);
+          return [item.id, !!(pair && pair.bgTexture && pair.videoEl.readyState >= 2)];
+        })
+      ),
+      externalTracks: billboardMgr.hasExternalTracks,
+      foregroundMode: state.foregroundMode
+    }),
+    setCameraEnabled: (camId, enabled) => {
+      scheduler.setCameraEnabled(camId, enabled);
+      streamMgr.syncActiveCameras(scheduler.activeIds, performance.now());
+    },
+    setForegroundMode: (mode) => applyForegroundMode(mode),
+    /** 把主观察相机锁定到指定监控相机的位姿与视场角（绕过轨道控制器，保留滚转角） */
+    lockPoseToCamera: (camId) => {
+      const item = scheduler.getCameraById(camId);
+      if (!item) return false;
+      item.camera.updateMatrixWorld(true);
+      evalPoseLock = {
+        position: item.camera.getWorldPosition(new THREE.Vector3()),
+        quaternion: item.camera.getWorldQuaternion(new THREE.Quaternion())
+      };
+      mainCamera.fov = item.intrinsics.fovY;
+      // 沿用监控相机自身的近裁剪面：相机常嵌在墙体 / 立柱模型内部，过近的裁剪面会只看到墙体内侧
+      if (item.intrinsics.near) mainCamera.near = item.intrinsics.near;
+      mainCamera.updateProjectionMatrix();
+      return true;
+    },
+    /** 隐藏 / 恢复不属于融合画面本身的叠加物（视锥线框、目标标签与光环、采点标记） */
+    setOverlaysVisible: (visible) => {
+      helperGroup.visible = visible;
+      badges.group.visible = visible;
+      pointPicker.markerGroup.visible = visible;
+    },
+    /**
+     * 抓取主画布的一帧 PNG。
+     * @param {{probe?: boolean, atMediaTime?: number}} opts probe = 覆盖度探针帧；
+     *   atMediaTime = 等到各槽位视频已呈现帧的媒体时间中位数首次落入 [t, t + 0.25) 秒时再抓
+     */
+    capture: ({ probe = false, atMediaTime = null } = {}) =>
+      new Promise((resolve) => {
+        evalCapture = {
+          probe,
+          resolve,
+          due: () => {
+            if (atMediaTime === null) return true;
+            const ts = Object.values(readSlotMediaTimes())
+              .filter((t) => !t.paused)
+              .map((t) => t.mediaTime)
+              .sort((x, y) => x - y);
+            if (!ts.length) return false;
+            const median = ts[Math.floor(ts.length / 2)];
+            return median >= atMediaTime && median < atMediaTime + 0.25;
+          }
+        };
+      })
+  };
+}
+
 animate(performance.now());
 
 window.addEventListener('resize', () => {

@@ -27,6 +27,10 @@ const FILL_WEIGHT = 1e-3;
 // 目标躯干沿高度的采样比例，用于判定某路相机能否看到完整的人
 const VISIBILITY_HEIGHTS = [0.1, 0.3, 0.5, 0.7, 0.9];
 const FRONTAL_MIN = 0.45;
+// 自适应融合：视频 / 替身切换的最短间隔、交叉淡化时长与回切滞回角（度）
+const PRESENT_MIN_SWITCH_MS = 500;
+const PRESENT_FADE_MS = 250;
+const PRESENT_HYSTERESIS_DEG = 10;
 // 面片朝向的指数平滑时间常数（毫秒）
 const YAW_SMOOTH_MS = 100;
 
@@ -58,6 +62,40 @@ export function selectPrimaryCamera(candidates, state, nowMs) {
     return { camId: best.camId, prevCamId: current.camId, switchMs: nowMs };
   }
   return state;
+}
+
+/**
+ * 纯算法：自适应融合下每个目标的呈现方式（真实视频面片 / 数字替身），带滞回与最短切换间隔
+ * @param {number} angleDeg 目标中心处，指向观察者与指向主相机两方向的夹角
+ * @param {boolean} hasCamera 是否有实时槽位相机能看到该目标
+ * @param {{mode:'video'|'avatar', switchMs:number, fresh:boolean}|undefined} state
+ * @param {number} nowMs
+ * @param {number} takeoverDeg 替身接管角度
+ * @returns {{mode:'video'|'avatar', switchMs:number, fresh:boolean}} fresh = 首帧状态，无淡化
+ */
+export function selectPresentation(angleDeg, hasCamera, state, nowMs, takeoverDeg) {
+  if (!state) {
+    return { mode: hasCamera && angleDeg <= takeoverDeg ? 'video' : 'avatar', switchMs: nowMs, fresh: true };
+  }
+  if (!hasCamera) {
+    return state.mode === 'avatar' ? state : { mode: 'avatar', switchMs: nowMs, fresh: false };
+  }
+  const held = nowMs - state.switchMs >= PRESENT_MIN_SWITCH_MS;
+  if (state.mode === 'video' && angleDeg > takeoverDeg && held) return { mode: 'avatar', switchMs: nowMs, fresh: false };
+  if (state.mode === 'avatar' && angleDeg < takeoverDeg - PRESENT_HYSTERESIS_DEG && held) {
+    return { mode: 'video', switchMs: nowMs, fresh: false };
+  }
+  return state;
+}
+
+/**
+ * 纯算法：视频面片的显示权重（1 = 完全是视频，0 = 完全是替身），切换时按 smoothstep 交叉淡化
+ */
+export function presentationVideoWeight(state, nowMs) {
+  const target = state.mode === 'video' ? 1 : 0;
+  if (state.fresh) return target;
+  const t = smoothstep01((nowMs - state.switchMs) / PRESENT_FADE_MS);
+  return target === 1 ? t : 1 - t;
 }
 
 /**
@@ -234,6 +272,8 @@ export class FreeViewpointFusion {
     this._prevSlotCamIds = new Array(MAX_CAMS).fill(null);
     this._camStates = new Map(); // 目标 id -> { camId, prevCamId, switchMs }
     this._yawStates = new Map(); // 目标 id -> { yaw, ms }：平滑后的面片朝向
+    this._presentStates = new Map(); // 目标 id -> selectPresentation 状态（自适应融合）
+    this.videoWeights = new Map(); // 目标 id -> 视频面片权重 0..1，每次 update 重建
     this._firstSeenStates = new Map(); // 目标 id -> firstSeenMs：160ms 平滑淡入
     this._tmpView = new THREE.Vector3();
     this._tmpPoint = new THREE.Vector3();
@@ -251,6 +291,8 @@ export class FreeViewpointFusion {
     this._camStates.clear();
     this._yawStates.clear();
     this._firstSeenStates.clear();
+    this._presentStates.clear();
+    this.videoWeights.clear();
   }
 
   get matteUniforms() {
@@ -441,17 +483,28 @@ export class FreeViewpointFusion {
    * @param {Array} slotCams 调度器当前激活槽位的相机条目（下标即槽位号）
    * @param {THREE.Camera} mainCamera 当前观察相机
    * @param {number} nowMs 当前时间（毫秒）
-   * @returns {Array} 本帧实际放置了面片的轨迹
+   * @param {{avatarTakeoverDeg?: number}} opts 给出 avatarTakeoverDeg 即为自适应融合：无相机可见的目标不跳过（交给替身），
+   *   远离相机的目标按角度切换为替身
+   * @returns {Array} 本帧放置了面片或交给替身的轨迹
    */
-  update(tracks, slotCams, mainCamera, nowMs) {
+  update(tracks, slotCams, mainCamera, nowMs, opts = {}) {
     if (!this.visible) return [];
+    const takeoverDeg = opts.avatarTakeoverDeg;
+    const hybrid = takeoverDeg !== undefined;
+    this.videoWeights.clear();
+    const cardless = [];
 
     const viewerPos = mainCamera.position;
     const entries = [];
-    if (this._slotPairs.some(Boolean)) {
+    const anyLive = this._slotPairs.some(Boolean);
+    {
       for (const tr of tracks) {
         if (entries.length >= MAX_TARGETS) break;
         if ((tr.hits ?? 0) < 2) continue;
+        if (!anyLive) {
+          if (hybrid) cardless.push(tr);
+          continue;
+        }
 
         const seenSlots = [];
         for (let i = 0; i < MAX_CAMS; i++) {
@@ -460,7 +513,10 @@ export class FreeViewpointFusion {
           this._tmpView.set(tr.x, tr.y + tr.height * 0.5, tr.z).applyMatrix4(item.camera.matrixWorldInverse);
           if (projectCameraPointToPixel(this._tmpView, item.intrinsics, item.distortion)) seenSlots.push(i);
         }
-        if (!seenSlots.length) continue;
+        if (!seenSlots.length) {
+          if (hybrid) cardless.push(tr);
+          continue;
+        }
 
         const extent = resolveCardExtent(tr);
         // 像素归属判定要求目标位置可靠：纯视觉检测的落脚点误差可达数十厘米，用它去认领别人的像素会把正常目标切出缺口
@@ -504,6 +560,17 @@ export class FreeViewpointFusion {
       if (!pose.flat) pose.normal = this._smoothNormal(tr.id, pose.normal, nowMs);
       const bowAlign = outwardNormal[0] * pose.normal[0] + outwardNormal[1] * pose.normal[1];
 
+      let videoWeight = 1;
+      if (hybrid) {
+        const angleDeg = THREE.MathUtils.radToDeg(
+          Math.acos(THREE.MathUtils.clamp(this._viewCosine(tr, slotCams[primary.slot].camera.position, viewerPos), -1, 1))
+        );
+        const presentState = selectPresentation(angleDeg, true, this._presentStates.get(tr.id), nowMs, takeoverDeg);
+        this._presentStates.set(tr.id, presentState);
+        videoWeight = presentationVideoWeight(presentState, nowMs);
+        this.videoWeights.set(tr.id, videoWeight);
+      }
+
       const card = this._acquireCard(shown);
       const weights = card.material.uniforms.uCamWeight.value;
       for (let i = 0; i < MAX_CAMS; i++) {
@@ -535,7 +602,7 @@ export class FreeViewpointFusion {
         firstSeenMs = nowMs;
         this._firstSeenStates.set(tr.id, firstSeenMs);
       }
-      card.material.uniforms.uFadeOpacity.value = THREE.MathUtils.clamp((nowMs - firstSeenMs) / 160, 0.08, 1.0);
+      card.material.uniforms.uFadeOpacity.value = THREE.MathUtils.clamp((nowMs - firstSeenMs) / 160, 0.08, 1.0) * videoWeight;
       card.material.uniforms.uFlat.value = pose.flat ? 1.0 : 0.0;
       card.material.uniforms.uCardBow.value = pose.flat ? 0.0 : CARD_BOW_DEPTH * bowAlign;
       card.material.uniforms.uSupportRadius.value = tr.exactTrack ? SUPPORT_RADIUS_EXACT : SUPPORT_RADIUS_VISUAL;
@@ -553,6 +620,10 @@ export class FreeViewpointFusion {
       shadow.scale.set(shadowR, 1, shadowR);
       shadow.material.uniforms.uFoot.value.set(tr.x, tr.y, tr.z);
       shadow.material.uniforms.uBodyHeight.value = tr.height;
+      if (videoWeight <= 0.01) {
+        card.visible = false;
+        shadow.visible = false;
+      }
     });
 
     // 按距主观察相机由远及近赋予递增 renderOrder，根除半透明边缘先写深度切穿后方重叠人物的问题
@@ -572,6 +643,13 @@ export class FreeViewpointFusion {
       this._cardPool[0].renderOrder = 2;
     }
 
+    for (const tr of cardless) {
+      const presentState = selectPresentation(180, false, this._presentStates.get(tr.id), nowMs, takeoverDeg);
+      this._presentStates.set(tr.id, presentState);
+      this.videoWeights.set(tr.id, presentationVideoWeight(presentState, nowMs));
+      seenIds.add(tr.id);
+    }
+    for (const id of this._presentStates.keys()) if (!seenIds.has(id)) this._presentStates.delete(id);
     for (const id of this._camStates.keys()) if (!seenIds.has(id)) this._camStates.delete(id);
     for (const id of this._yawStates.keys()) if (!seenIds.has(id)) this._yawStates.delete(id);
     for (const id of this._firstSeenStates.keys()) if (!seenIds.has(id)) this._firstSeenStates.delete(id);
@@ -580,7 +658,7 @@ export class FreeViewpointFusion {
     this._cardUniforms.uTargetCount.value = shown;
     for (let i = shown; i < this._cardPool.length; i++) this._cardPool[i].visible = false;
     for (let i = shown; i < this._shadowPool.length; i++) this._shadowPool[i].visible = false;
-    return entries.map((e) => e.tr);
+    return [...entries.map((e) => e.tr), ...cardless];
   }
 
   /**
@@ -607,7 +685,7 @@ export class FreeViewpointFusion {
       if (mask) {
         raw.uMaskTile.value.fromArray(mask.tile);
         const maskEl = mask.texture.image;
-        raw.uMaskTexel.value.set(1 / (maskEl.videoWidth || 1), 1 / (maskEl.videoHeight || 1));
+        raw.uMaskTexel.value.set(1 / (maskEl.videoWidth || maskEl.width || 1), 1 / (maskEl.videoHeight || maskEl.height || 1));
       }
       this._renderTile(renderer, this._rtRaw, i);
     }

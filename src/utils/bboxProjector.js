@@ -3,7 +3,7 @@ import * as THREE from 'three';
 /**
  * 与 Shader 一致的 OpenCV Brown-Conrady 正向畸变投影：相机坐标系点 -> 畸变像素坐标 (u, v)
  */
-export function projectCameraPointToPixel(viewPos, intr, dist = {}) {
+export function projectCameraPointToPixel(viewPos, intr, dist = {}, clipToImage = true) {
   if (viewPos.z >= -0.05) return null;
   const x = viewPos.x / (-viewPos.z);
   const y = viewPos.y / viewPos.z;
@@ -22,7 +22,7 @@ export function projectCameraPointToPixel(viewPos, intr, dist = {}) {
 
   const u = xDist * intr.fx + intr.cx;
   const v = yDist * intr.fy + intr.cy;
-  if (u < 0 || u > intr.width || v < 0 || v > intr.height) return null;
+  if (clipToImage && (u < 0 || u > intr.width || v < 0 || v > intr.height)) return null;
   return { u, v };
 }
 

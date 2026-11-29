@@ -98,6 +98,8 @@ export function injectMultiProjection(material, sharedUniforms) {
         '#include <common>',
         `#include <common>
          #define MAX_CAMS ${MAX_CAMS}
+         #define PROJ_MAX_FOOTPRINT_TEXELS 8.0
+         #define PROJ_LOD_BIAS 0.5
          uniform int uActiveCams;
          uniform sampler2D uVideoTex[MAX_CAMS];
          uniform float uIsVideoTex[MAX_CAMS];
@@ -109,6 +111,8 @@ export function injectMultiProjection(material, sharedUniforms) {
          uniform vec4 uDistortion[MAX_CAMS];   // (k1, k2, p1, p2)
          uniform vec4 uColorAdjust[MAX_CAMS];  // (brightness, contrast, saturation, 0)
          uniform vec3 uColorGain[MAX_CAMS];    // 跨相机自动色彩匹配的线性 RGB 增益
+         uniform vec2 uImageSize[MAX_CAMS];    // 各路相机图像分辨率（像素）
+         uniform float uBlendSharpness;        // 重叠区择优锐度：1 = 按画质加权平均，越大越接近只取最佳相机
          uniform float uOpacity;
          uniform float uFeather;
          uniform float uDepthBias;
@@ -119,13 +123,14 @@ export function injectMultiProjection(material, sharedUniforms) {
          varying vec4 vProjWorldPos;
          varying vec3 vProjWorldNormal;
 
-         vec4 sampleVideoSlot(int idx, vec2 uv) {
-           if (idx == 0) return texture2D(uVideoTex[0], uv);
-           else if (idx == 1) return texture2D(uVideoTex[1], uv);
-           else if (idx == 2) return texture2D(uVideoTex[2], uv);
-           else if (idx == 3) return texture2D(uVideoTex[3], uv);
-           else if (idx == 4) return texture2D(uVideoTex[4], uv);
-           else return texture2D(uVideoTex[5], uv);
+         // 显式梯度采样：背景底图带 Mipmap，梯度由世界坐标导数解析给出，避免遮挡 / 视锥边缘处 UV 不连续选中最粗的 Mip
+         vec4 sampleVideoSlotGrad(int idx, vec2 uv, vec2 gx, vec2 gy) {
+           if (idx == 0) return textureGrad(uVideoTex[0], uv, gx, gy);
+           else if (idx == 1) return textureGrad(uVideoTex[1], uv, gx, gy);
+           else if (idx == 2) return textureGrad(uVideoTex[2], uv, gx, gy);
+           else if (idx == 3) return textureGrad(uVideoTex[3], uv, gx, gy);
+           else if (idx == 4) return textureGrad(uVideoTex[4], uv, gx, gy);
+           else return textureGrad(uVideoTex[5], uv, gx, gy);
          }
 
          float sampleDepthSlot(int idx, vec2 uv) {
@@ -137,12 +142,35 @@ export function injectMultiProjection(material, sharedUniforms) {
            else return texture2D(uDepthMap[5], uv).r;
          }
 
-         ${GLSL_CAMERA_MODEL}`
+         ${GLSL_CAMERA_MODEL}
+
+         // 世界空间偏移 worldOffset 对应的视频 UV 变化，并限制为最多 PROJ_MAX_FOOTPRINT_TEXELS 个像素
+         vec2 projectedUvDelta(int i, vec3 worldOffset, vec2 uv0) {
+           vec4 vp = uProjViewMatrix[i] * vec4(vProjWorldPos.xyz + worldOffset, 1.0);
+           if (vp.z >= -0.05) return vec2(0.0);
+           vec2 uv1 = computeDistortedUV(vp.xyz, uIntrinsics[i], uDistortion[i]);
+           if (uv1.x == -1.0 && uv1.y == -1.0) return vec2(0.0);
+           vec2 g = (uv1 - uv0) * PROJ_LOD_BIAS;
+           vec2 px = g * uImageSize[i];
+           float m = max(abs(px.x), abs(px.y));
+           return m > PROJ_MAX_FOOTPRINT_TEXELS ? g * (PROJ_MAX_FOOTPRINT_TEXELS / m) : g;
+         }`
       )
       .replace(
         '#include <tonemapping_fragment>',
         `
-        vec3 accumVideo = vec3(0.0);
+        // 在统一控制流内取一次世界坐标屏幕导数，供各相机解析出视频 UV 梯度
+        vec3 worldDx = dFdx(vProjWorldPos.xyz);
+        vec3 worldDy = dFdy(vProjWorldPos.xyz);
+
+        vec3 camColor[MAX_CAMS];
+        float camValid[MAX_CAMS];
+        float camScore[MAX_CAMS];
+        for (int i = 0; i < MAX_CAMS; i++) {
+          camColor[i] = vec3(0.0);
+          camValid[i] = 0.0;
+          camScore[i] = 0.0;
+        }
         float totalWeight = 0.0;
         vec3 worldN = normalize(vProjWorldNormal);
 
@@ -203,19 +231,37 @@ export function injectMultiProjection(material, sharedUniforms) {
           float edgeWeight = smoothstep(0.0, max(uFeather, 0.001), min(edgeDist.x, edgeDist.y));
           float weight = edgeWeight * grazingWeight * visibility;
 
-          vec3 rawVideo = sampleVideoSlot(i, videoUV).rgb;
+          vec2 uvGradX = projectedUvDelta(i, worldDx, videoUV);
+          vec2 uvGradY = projectedUvDelta(i, worldDy, videoUV);
+          vec3 rawVideo = sampleVideoSlotGrad(i, videoUV, uvGradX, uvGradY).rgb;
           // WebGL2 下 VideoTexture 未经硬件 sRGB->Linear 解码，需手动解码以与静态背景/PBR 色彩空间一致
           if (uIsVideoTex[i] > 0.5) {
             rawVideo = pow(max(rawVideo, vec3(0.0)), vec3(2.2));
           }
           vec3 videoColor = applyColorAdjust(rawVideo, uColorAdjust[i]) * uColorGain[i];
 
-          accumVideo += videoColor * weight;
+          // 画质：单位面积上的纹素密度 fy^2 * cos / dist^2（越高说明该相机越能分辨这块表面）
+          float fyPx = uIntrinsics[i].y * uImageSize[i].y;
+          float camDist = max(distance(uProjCamPos[i], vProjWorldPos.xyz), 1e-3);
+          float quality = fyPx * fyPx * ndotv / (camDist * camDist);
+
+          camColor[i] = videoColor;
+          camValid[i] = weight;
+          camScore[i] = weight * quality;
           totalWeight += weight;
         }
 
         if (totalWeight > 0.001) {
-          vec3 blendedVideo = accumVideo / totalWeight;
+          float scoreMax = 0.0;
+          for (int i = 0; i < MAX_CAMS; i++) scoreMax = max(scoreMax, camScore[i]);
+          vec3 accumVideo = vec3(0.0);
+          float accumBlend = 0.0;
+          for (int i = 0; i < MAX_CAMS; i++) {
+            float b = camScore[i] > 0.0 ? pow(camScore[i] / scoreMax, uBlendSharpness) : 0.0;
+            accumVideo += camColor[i] * b;
+            accumBlend += b;
+          }
+          vec3 blendedVideo = accumVideo / max(accumBlend, 1e-6);
           float finalAlpha = clamp(totalWeight, 0.0, 1.0) * uOpacity;
           gl_FragColor.rgb = mix(gl_FragColor.rgb, blendedVideo, finalAlpha);
         }

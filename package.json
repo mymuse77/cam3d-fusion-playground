@@ -6,13 +6,15 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node tests/verify_all.mjs"
+    "test": "node tests/verify_all.mjs",
+    "eval": "node tools/eval/capture.mjs && python tools/eval/score.py"
   },
   "dependencies": {
     "lil-gui": "^0.19.2",
     "three": "^0.170.0"
   },
   "devDependencies": {
+    "playwright-core": "1.61.1",
     "vite": "^5.4.0"
   }
 }

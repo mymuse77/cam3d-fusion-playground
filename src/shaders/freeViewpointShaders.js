@@ -49,7 +49,7 @@ export const MATTE_RAW_FRAG = `
   void main() {
     // VideoTexture 以原始 sRGB 上传；背景底图经硬件解码为 Linear，需转回 sRGB 后再比较
     vec3 fg = texture2D(uVideo, vUv).rgb;
-    vec3 bg = clamp(pow(max(texture2D(uBg, vUv).rgb, vec3(0.0)), vec3(1.0 / 2.2)) * uGain, 0.0, 1.0);
+    vec3 bg = clamp(pow(max(textureLod(uBg, vUv, 0.0).rgb, vec3(0.0)), vec3(1.0 / 2.2)) * uGain, 0.0, 1.0);
 
     float maxDiff = max(abs(fg.r - bg.r), max(abs(fg.g - bg.g), abs(fg.b - bg.b)));
     float lumFg = dot(fg, vec3(0.299, 0.587, 0.114));
