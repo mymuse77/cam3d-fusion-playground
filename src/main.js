@@ -180,6 +180,7 @@ function disposeAiClient() {
 function startAiClient(url) {
   disposeAiClient();
   billboardMgr.setExternalTracks(null);
+  billboardMgr.setMaskAtlas(null);
   aiClient = new AiStreamClient({
     url,
     onStatus: (msg) => updateStatusBar(msg),
@@ -189,6 +190,26 @@ function startAiClient(url) {
     }
   });
   billboardMgr.setExternalTracks(aiClient.timeline);
+}
+
+/**
+ * 加载预设自带的离线轨迹与掩膜图集；两者都没有的预设保持纯视觉检测路径。
+ * 轨迹读回之前不动立牌管理器上已挂的时间线；期间若换了预设或重新连上 AI 流，读回的结果作废
+ */
+function loadRecordedArtifacts(config) {
+  if (config.scene?.tracksUrl) {
+    fetch(config.scene.tracksUrl)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then((data) => {
+        if (currentConfig !== config || aiClient) return;
+        billboardMgr.setExternalTracks(data ? new RecordedTrackTimeline(data) : null);
+      });
+  }
+
+  if (config.scene?.maskAtlasUrl) {
+    billboardMgr.setMaskAtlas(config.scene.maskAtlasUrl, config.scene.maskCamOrder, config.scene.maskAtlasGrid);
+  }
 }
 let ptzItem = null;
 
@@ -251,20 +272,7 @@ async function applyCamerasConfig(config) {
   if (aiStreamUrl) {
     startAiClient(aiStreamUrl);
   } else {
-    if (config.scene?.tracksUrl) {
-      fetch(config.scene.tracksUrl)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data && currentConfig === config) {
-            billboardMgr.setExternalTracks(new RecordedTrackTimeline(data));
-          }
-        })
-        .catch(() => {});
-    }
-
-    if (config.scene?.maskAtlasUrl) {
-      billboardMgr.setMaskAtlas(config.scene.maskAtlasUrl, config.scene.maskCamOrder, config.scene.maskAtlasGrid);
-    }
+    loadRecordedArtifacts(config);
   }
 
   const colors = ['#00e5ff', '#ff9f1c', '#a855f7'];
@@ -1058,8 +1066,15 @@ f7.add(aiStreamUrlField, 'url').name('AI 流地址 (ws://)');
 f7.add({ toggle: () => {
   if (aiClient) {
     disposeAiClient();
-    billboardMgr.setExternalTracks(null);
-    updateStatusBar('[AI 流] 已断开');
+    // 预设带离线轨迹时，已断开的实时时间线先留着（1 秒内自然失效），等离线轨迹读回再替换：
+    // 中间若出现"无外部轨迹"的空档，主循环会临时启动纯视觉定位并卡顿数秒
+    if (!currentConfig?.scene?.tracksUrl) billboardMgr.setExternalTracks(null);
+    if (currentConfig) loadRecordedArtifacts(currentConfig);
+    updateStatusBar(
+      currentConfig?.scene?.tracksUrl || currentConfig?.scene?.maskAtlasUrl
+        ? '[AI 流] 已断开，已恢复当前预设的离线轨迹与掩膜'
+        : '[AI 流] 已断开'
+    );
   } else {
     startAiClient(aiStreamUrlField.url.trim());
   }

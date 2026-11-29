@@ -1,6 +1,6 @@
 # 数字孪生视频融合：逐步骤测试实操手册 (`TEST_MANUAL.md`)
 
-本手册配合 `cam3d-fusion-playground` v3.0 工程使用，涵盖从环境启动、6 大核心功能练习、Web 联合标定与 Python OpenCV `solvePnPRansac` 联调到常见报错排查的完整操作步骤与推荐参数。
+本手册配合 `cam3d-fusion-playground` v3.0 工程使用，涵盖从环境启动、8 大核心功能练习、Web 联合标定与 Python OpenCV `solvePnPRansac` 联调到常见报错排查的完整操作步骤与推荐参数。
 
 ---
 
@@ -29,7 +29,7 @@ python python-tools/calib_toolkit.py pnp --input public/demo-blender/calib_point
 python python-tools/calib_toolkit.py pnp --input public/demo-blender/calib_points_cam_fixed_02.json --config public/demo-blender/park_cameras_blender.json
 ```
 随后在页面左上角点击 **「加载 Blender 5.3 实景套组」**，即可直接查看两路 Blender 监控视频像素级投射到同源 3D 建筑上的融合效果（也可用 `public/demo-blender/cam_fixed_01_ref.png` 在 Web 标定台亲手练习 2D/3D 采点求解）。
-- **体验「前景融合模式」切换**：在左上角或右上角 GUI 切换 **「动静分离 + 3D 视频立牌（推荐）」**、**「动静分离 + 多视角自由视点融合」**（绕着目标转动视角，应看到目标随之换成对应侧相机拍到的真实正面 / 侧面 / 背面（切换时约 0.3 秒交叉淡化），脚下带接触阴影，头顶带类型 / ID 标签；无外部 3D 轨迹的实景（EPFL / Blender）由多视角占据度自动定位目标，GUI 中「自动色彩匹配（跨相机）」可对比开关前后的相机色差接缝；NVIDIA 仓库实景下效果最佳）、**「原始视频直投（对比躺地 V 字双影）」** 与 **「纯静态背景（隐藏动态前景 / 专心标定）」**，直观对比消除地面重影前后将动态巡检员与 AGV 真正立在三维地面/高台上的效果。
+- **体验「前景融合模式」切换**：在左上角或右上角 GUI 切换 **「动静分离 + 3D 视频立牌（AI 掩膜增强）」**、**「动静分离 + 多视角自由视点融合」**（绕着目标转动视角，应看到目标随之换成对应侧相机拍到的真实正面 / 侧面 / 背面（切换时约 0.3 秒交叉淡化），脚下带接触阴影，头顶带类型 / ID 标签；无外部 3D 轨迹的实景（EPFL / Blender）由多视角占据度自动定位目标，GUI 中「自动色彩匹配（跨相机）」可对比开关前后的相机色差接缝；NVIDIA 仓库实景下效果最佳）、**「原始视频直投（对比躺地 V 字双影）」** 与 **「纯静态背景（隐藏动态前景 / 专心标定）」**，直观对比消除地面重影前后将动态巡检员与 AGV 真正立在三维地面/高台上的效果。
 
 ### 4. 实景“脏数据 / 容错”压测套组（广角畸变、棋盘格标定、色差与模实偏差）
 如需压测真实工地常见痛点（桶形畸变+偏心光心、双机位冷暖曝光反差、施工移位+树木遮挡、支架滚转歪斜及采点手抖+误点 Outlier），可执行：
@@ -50,7 +50,7 @@ python python-tools/calib_toolkit.py pnp --input public/demo-blender-dirty/calib
 
 ---
 
-## 二、6 大实操练习逐步骤指南
+## 二、8 大实操练习逐步骤指南
 
 ### 练习 1：多路视频流接入、PCF 软遮挡与去掠射角拉伸
 **目标**：掌握多路本地/远程视频接入（含槽位休眠）、双通道深度遮挡防穿模、PCF 3×3 边缘柔化，以及侧墙法线衰减消除拉丝感。
@@ -136,6 +136,41 @@ python python-tools/calib_toolkit.py pnp --input public/demo-blender-dirty/calib
 
 ---
 
+### 练习 7：自适应融合与实时 AI 流
+**目标**：体验"近相机视角看真实视频、远视角自动换数字替身"的自适应融合，并用回放服务器跑通实时 AI 流的接入、断线与自动重连（NVIDIA 预设）。
+
+1. 生成 / 确认 NVIDIA 预设资产已就绪（见 `docs/REAL_FUSION_GUIDE.md` 量化验收一节），点击左侧 **「加载 NVIDIA 仓库实景(6路)」**。
+2. 把 **「前景融合模式」** 切到 **「动静分离 + 自适应融合（近相机视角真实视频 / 远视角数字替身）」**，在右上角 GUI「练习 1：投影画质、PCF 与去拉伸」里找到 **「替身接管角度(°)」**（默认 `50`）。
+3. 绕着人群缓慢转动视角。*预期现象*：靠近某路监控视角时是真实视频人物；转到远离所有相机的方向，约 `0.25` 秒内平滑换成数字替身，转回再换回真实视频；没有任何相机能看到的人直接以数字替身出现。把 **「替身接管角度(°)」** 调到 `30` / `70` 对比，替身出现得更多 / 更少。
+4. 安装并启动回放服务器（另开终端）：
+   ```bash
+   pip install websockets
+   python tools/ai-sim/replay_server.py --config public/demo-nvidia-w16/park_cameras_w16.json
+   ```
+   服务器预加载约 `40 s`，终端出现"就绪"后再继续。
+5. 展开右上角 GUI **「练习 7：实时 AI 流」**，保持 **「AI 流地址 (ws://)」** 为 `ws://localhost:8765`，点击 **「连接 / 断开」**。*预期现象*：**「状态」** 显示 `已连接 轨迹 15/s 掩膜 90/s`，**「结果延迟(ms)」** 由 `-` 变为一个数值，画面中目标继续正常显示（此时数据来自实时流而不是离线文件）。
+6. 在服务器终端按 `Ctrl-C` 停掉服务器。*预期现象*：约 1 ~ 2 秒后目标消失，**「状态」** 变成 `重连中 (第 N 次)`。重新启动服务器后，不刷新页面，目标会自动回来。
+7. 再点一次 **「连接 / 断开」**（或停止服务器后直接断开）。*预期现象*：状态栏提示已断开并恢复当前预设的离线轨迹与掩膜，目标仍在。
+8. 也可直接用 URL 参数连接：`http://localhost:5173/?aiStream=ws://localhost:8765`。
+
+> 已知限制：实时相机的 `epoch` 时钟路径尚未用真实 WebRTC 源端到端跑通；逐相机 2D `detections` 目前只计数、不参与融合。消息格式见 `docs/AI_STREAM_PROTOCOL.md`。
+
+---
+
+### 练习 8：留出相机量化评估
+**目标**：用数字衡量融合质量——依次拿掉每路相机，让主视角锁定到它的位姿，把其余相机融合出的画面与它真实拍到的画面逐像素比较（仅支持 NVIDIA 预设：需要帧级同步的多路视频、逐帧 AI 掩膜，且相机无畸变、主点居中）。
+
+1. 保持 `npm run dev` 在 `http://localhost:5173` 运行，本机装有 Chrome，Python 装有 `opencv-python` 与 `numpy`。
+2. 在另一个终端运行：
+   ```bash
+   npm run eval
+   ```
+   完整采集约需数分钟，终端会逐路相机打印进度。想快一点：`node tools/eval/capture.mjs --out .tmp_eval/quick --modes freeview --cams camera,camera_02`，再 `python tools/eval/score.py --dir .tmp_eval/quick`。
+3. *预期现象*：打分脚本打印两张表——静态场景（覆盖率 / PSNR / SSIM / 清晰度比）与动态前景（漏画率 / 可见区漏画率 / 重影占比 / IoU / IoU上限 / PSNR / SSIM）；结果写入 `.tmp_eval/latest/results.json`，`diag/` 里是并排对照图。
+4. 对照参考基线（NVIDIA 预设，6 路、220 个目标）：静态 `19.82 dB` / `0.812` / `0.65`；自由视点漏画率 `16.4%`、可见区漏画率 `4.8%`、IoU `0.452`；自适应融合 `12.3%` / `3.7%` / `0.494`；3D 视频立牌 `21.4%` / `15.5%` / `0.367`；IoU 上限约 `0.68`。这些指标衡量位置与轮廓，不衡量"是不是真实画面"。
+
+---
+
 ## 三、常见报错与排查清单
 
 | 现象 / 报错 | 常见原因 | 解决方案 |
@@ -144,4 +179,8 @@ python python-tools/calib_toolkit.py pnp --input public/demo-blender-dirty/calib
 | 上传 `.glb` 后**某面墙死活投不上视频** | 该墙面法线朝向建筑内部，被掠射角算法剔除 | 在建模软件中重新计算外向法线，或临时将「掠射角淡出阈值」调低验证 |
 | 远程 `.m3u8` 流在 Chrome 桌面端无法播放 | Chrome 桌面端原生不支持 HLS（仅 Safari 支持） | 改用 MediaMTX / ZLMediaKit 提供的 WebRTC **WHEP** 地址或 MP4 流 |
 | `solvePnP` / Web 标定重投影误差 > 10px | 选点共面（全在同一面墙）、2D/3D 点顺序错位或未标定广角畸变 | 重新采集立体分布的 6~8 个点，严格核对 `#1~#6` 对应顺序，广角镜头先标定 `k1/k2` |
+| `npm run eval` 报 `等待相机就绪超时` | NVIDIA 预设资产缺失（视频 / `tracks_w16.json` / `masks_w16.mp4`），或开发服务器不在 `5173` 端口 | 先按 `docs/REAL_FUSION_GUIDE.md` 量化验收一节生成资产；确认 `npm run dev` 的地址是 `http://localhost:5173`，否则给 `capture.mjs` 加 `--url`。 |
+| `npm run eval` 报找不到 Chrome 通道 | 脚本用系统已安装的 Chrome（`channel: 'chrome'`）无头运行 | 安装 Google Chrome。 |
+| 回放服务器报 `ModuleNotFoundError: websockets` | 缺少 Python 依赖 | `pip install websockets`。 |
+| `npm test` / `npm run dev` 报语法或模块错误 | Node 版本低于 18 | 升级到 Node.js v18+。 |
 | `npm install` 安装极慢或超时 | 默认 npm 源网络波动 | 执行 `npm install --registry=https://registry.npmmirror.com` |
