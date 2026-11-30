@@ -1,6 +1,6 @@
 # 数字孪生视频融合：逐步骤测试实操手册 (`TEST_MANUAL.md`)
 
-本手册配合 `cam3d-fusion-playground` v3.0 工程使用，涵盖从环境启动、8 大核心功能练习、Web 联合标定与 Python OpenCV `solvePnPRansac` 联调到常见报错排查的完整操作步骤与推荐参数。
+本手册配合 `cam3d-fusion-playground` v3.0 工程使用，涵盖从环境启动、9 大核心功能练习、Web 联合标定与 Python OpenCV `solvePnPRansac` 联调到常见报错排查的完整操作步骤与推荐参数。
 
 ---
 
@@ -50,7 +50,7 @@ python python-tools/calib_toolkit.py pnp --input public/demo-blender-dirty/calib
 
 ---
 
-## 二、8 大实操练习逐步骤指南
+## 二、9 大实操练习逐步骤指南
 
 ### 练习 1：多路视频流接入、PCF 软遮挡与去掠射角拉伸
 **目标**：掌握多路本地/远程视频接入（含槽位休眠）、双通道深度遮挡防穿模、PCF 3×3 边缘柔化，以及侧墙法线衰减消除拉丝感。
@@ -160,7 +160,7 @@ python python-tools/calib_toolkit.py pnp --input public/demo-blender-dirty/calib
 ### 练习 8：留出相机量化评估
 **目标**：用数字衡量融合质量——依次拿掉每路相机，让主视角锁定到它的位姿，把其余相机融合出的画面与它真实拍到的画面逐像素比较（仅支持 NVIDIA 预设：需要帧级同步的多路视频、逐帧 AI 掩膜，且相机无畸变、主点居中）。
 
-1. 保持 `npm run dev` 在 `http://localhost:5173` 运行，本机装有 Chrome，Python 装有 `opencv-python` 与 `numpy`。
+1. 保持 `npm run dev` 在 `http://localhost:5173` 运行，本机装有 Chrome，Python 装有 `opencv-python` 与 `numpy`。评估 NVIDIA 实验室预设时给 `capture.mjs` 加 `--preset btn-load-nvidia-lab`（见练习 9）。
 2. 在另一个终端运行：
    ```bash
    npm run eval
@@ -168,6 +168,29 @@ python python-tools/calib_toolkit.py pnp --input public/demo-blender-dirty/calib
    完整采集约需数分钟，终端会逐路相机打印进度。想快一点：`node tools/eval/capture.mjs --out .tmp_eval/quick --modes freeview --cams camera,camera_02`，再 `python tools/eval/score.py --dir .tmp_eval/quick`。
 3. *预期现象*：打分脚本打印两张表——静态场景（覆盖率 / PSNR / SSIM / 清晰度比）与动态前景（漏画率 / 可见区漏画率 / 重影占比 / IoU / IoU上限 / PSNR / SSIM）；结果写入 `.tmp_eval/latest/results.json`，`diag/` 里是并排对照图。
 4. 对照参考基线（NVIDIA 预设，6 路、220 个目标）：静态 `19.82 dB` / `0.812` / `0.65`；自由视点漏画率 `16.4%`、可见区漏画率 `4.8%`、IoU `0.452`；自适应融合 `12.3%` / `3.7%` / `0.494`；3D 视频立牌 `21.4%` / `15.5%` / `0.367`；IoU 上限约 `0.68`。这些指标衡量位置与轮廓，不衡量"是不是真实画面"。
+
+---
+
+### 练习 9：从零准备第二套 NVIDIA 场景（实验室 Lab_000）
+**目标**：在本地什么都没有的前提下，用一条命令把 NVIDIA PhysicalAI-SmartSpaces（MTMC_Tracking_2025）的另一个场景下载、重建成可融合的预设，并做量化验收。Lab_000 是约 6 m × 9 m 的室内实验室，3 人持续走动，有铁丝网隔断、货架和桌面，与仓库预设差别明显（数据集许可 CC-BY-4.0）。
+
+1. 准备环境：`ffmpeg` 在 PATH 中；`pip install opencv-python numpy scipy h5py ultralytics`（`ultralytics` 会带上 PyTorch，首次运行自动下载 `yolo11n-seg.pt`）。不需要 Blender。
+2. 运行：
+   ```bash
+   python scripts/prepare_nvidia_scene.py --scene val/Lab_000 --slug lab000 --label "NVIDIA 实验室" --cams Camera_0000,Camera_0001,Camera_0003,Camera_0006,Camera_0008,Camera_0009
+   ```
+   全程约 6 分钟，下载约 60 MB：标注 13 MB、6 路 20 秒视频片段（远程截取）、每路 4 帧深度图（按需读取，整份深度图约 30 GB 不会下载）。中间结果缓存在 `.tmp_nvidia_lab000/`，可用 `--steps` 只重跑某几步（如 `--steps model,config`）。
+3. *预期现象*：终端依次打印各步骤；`align` 一步给出"标注帧 = 片段帧 + 150 +0"（标注与视频自动对齐）；`model` 一步打印地面高度（应接近 `0`）与透空格数量；最后在 `public/demo-nvidia-lab000/` 下生成视频、底图、`nvidia_lab000.glb`、`tracks_lab000.json`、`masks_lab000.mp4` 与 `park_cameras_lab000.json`。
+4. 刷新页面，点击左侧 **「加载 NVIDIA 实验室实景(6路)」**，切换 **「前景融合模式」** 对比四种前景。*预期现象*：实验室货架、桌面、紫色周转箱与模型贴合；3 个人在立牌 / 自由视点 / 自适应融合模式下都出现在正确位置。
+5. 量化验收：
+   ```bash
+   node tools/eval/capture.mjs --preset btn-load-nvidia-lab --out .tmp_eval/lab --modes freeview,hybrid,billboard
+   python tools/eval/score.py --dir .tmp_eval/lab
+   ```
+   参考基线（6 路、107 个目标）：静态 PSNR `15.73 dB` / SSIM `0.643` / 清晰度比 `0.83`；自由视点漏画率 `8.4%` / 可见区漏画率 `2.0%` / IoU `0.382`；自适应融合 `9.3%` / `3.1%` / `0.368`；3D 视频立牌 `13.1%` / `6.1%` / `0.406`。
+6. 换其他场景：`--scene` 可填 2025 版的 `train/Warehouse_000 ~ 014`、`val/Hospital_000`、`val/Warehouse_015` 等（`test/` 下的场景没有标注，不能用），`--cams` 从该场景 `calibration.json` 里挑最多 6 路重叠度高的相机；前端需要在 `src/main.js` 仿照「加载 NVIDIA 实验室实景(6路)」加一个按钮。
+
+> 已知限制：模型是由深度图融合的 2.5D 高度场，桌下、货架内部等被遮挡的部位会被填实；铁丝网这类透空结构按"能透过它看到地面"判为地面，但紧贴镜头的透空隔断仍可能被建成实体并挡住后面的人（Lab_000 的 Camera_0003 有一处）。
 
 ---
 

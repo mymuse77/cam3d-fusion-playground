@@ -1,6 +1,6 @@
 # 数字孪生：视频与 3D 模型融合全链路实操工程 (`cam3d-fusion-playground` v3.0)
 
-本项目基于 **Vite + Three.js + GLSL + Python OpenCV**，完整集成了数字孪生视频融合的 **8 大核心实操练习** 与 **生产级画质/算法/流媒体优化**，内置含斜坡与 0.8m 巡检高台的 PBR 工业园区练习场景、动态测试画布、球机变焦巡航、Web 在线 RANSAC+LM PnP 标定台与模拟 YOLO 双目标跨镜追踪，**零硬件依赖、开箱即用**。
+本项目基于 **Vite + Three.js + GLSL + Python OpenCV**，完整集成了数字孪生视频融合的 **9 大核心实操练习** 与 **生产级画质/算法/流媒体优化**，内置含斜坡与 0.8m 巡检高台的 PBR 工业园区练习场景、动态测试画布、球机变焦巡航、Web 在线 RANSAC+LM PnP 标定台与模拟 YOLO 双目标跨镜追踪，**零硬件依赖、开箱即用**。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **真实模型与多路监控融合实操指南**：[`docs/REAL_FUSION_GUIDE.md`](./docs/REAL_FUSION_GUIDE.md)（从资产自检、标定、画质调优到动态前景模式选择、实时 AI 流接入与量化验收的 Step by Step 流程）
 - **实时 AI 流协议**：[`docs/AI_STREAM_PROTOCOL.md`](./docs/AI_STREAM_PROTOCOL.md)（WebSocket 协议 v1：3D 轨迹、前景掩膜、时钟对齐与缓冲规则，附回放服务器 `tools/ai-sim/`）
-- **逐步骤测试实操手册**：[`docs/TEST_MANUAL.md`](./docs/TEST_MANUAL.md)（包含 8 大练习详细步骤、Web 联合标定与 Python `solvePnPRansac` 联调流程、推荐调试参数与报错排查清单）
+- **逐步骤测试实操手册**：[`docs/TEST_MANUAL.md`](./docs/TEST_MANUAL.md)（包含 9 大练习详细步骤、Web 联合标定与 Python `solvePnPRansac` 联调流程、推荐调试参数与报错排查清单）
 - **视频与 GLB 模型规范**：[`docs/ASSET_REQUIREMENTS.md`](./docs/ASSET_REQUIREMENTS.md)（包含监控视频 H.264 转码 FFmpeg 命令、GLB 材质/法线/Unlit 兼容/坐标系/本地 Draco 说明）
 - **后续优化待办清单**：[`docs/TODO.md`](./docs/TODO.md)（记录 PTZ 调度联动、24/32-bit 自适应深度、第一视角比对、BVH 加速、3D 视频立牌与延迟贴花等演进规划）
 
@@ -52,6 +52,12 @@ python tools/ai-sim/replay_server.py --config public/demo-nvidia-w16/park_camera
 npm run eval          # 采集 + 打分，结果在 .tmp_eval/latest
 ```
 说明与基线数字见 [`docs/REAL_FUSION_GUIDE.md`](./docs/REAL_FUSION_GUIDE.md) 的「量化验收」一节。
+
+### 6. 从零准备第二套 NVIDIA 场景：实验室 Lab_000（需 `ffmpeg`，Python `opencv-python numpy scipy h5py ultralytics`）
+```bash
+python scripts/prepare_nvidia_scene.py --scene val/Lab_000 --slug lab000 --label "NVIDIA 实验室" --cams Camera_0000,Camera_0001,Camera_0003,Camera_0006,Camera_0008,Camera_0009
+```
+约 6 分钟、下载约 60 MB，生成 `public/demo-nvidia-lab000/`，之后在页面点「加载 NVIDIA 实验室实景(6路)」。可通过 `--scene` 换成 2025 版的其他场景，详见 `docs/TEST_MANUAL.md` 练习 9。
 
 ---
 

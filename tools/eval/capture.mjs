@@ -18,7 +18,10 @@ const BASE_URL = args.url || 'http://localhost:5173';
 const OUT_DIR = path.resolve(args.out || '.tmp_eval/latest');
 const PRESET = args.preset || 'btn-load-nvidia';
 // 可做留出评估的预设：各路视频帧级同步、带逐帧 AI 掩膜，且相机无畸变（主画布可与原始画面逐像素对齐）
-const PRESET_CONFIGS = { 'btn-load-nvidia': '/demo-nvidia-w16/park_cameras_w16.json' };
+const PRESET_CONFIGS = {
+  'btn-load-nvidia': '/demo-nvidia-w16/park_cameras_w16.json',
+  'btn-load-nvidia-lab': '/demo-nvidia-lab000/park_cameras_lab000.json'
+};
 if (!PRESET_CONFIGS[PRESET]) throw new Error(`预设 ${PRESET} 尚不支持留出评估`);
 const MODES = (args.modes || 'freeview,billboard').split(',').filter(Boolean);
 // 动态前景的固定取样时刻（秒，视频媒体时间）：各模式、各次运行都取同一批帧，结果才可比

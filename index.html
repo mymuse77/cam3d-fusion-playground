@@ -15,7 +15,12 @@
       border: 1px solid rgba(255, 255, 255, 0.14);
       backdrop-filter: blur(8px); font-size: 12px; line-height: 1.6;
     }
-    #ui-bar h3 { font-size: 15px; color: #38bdf8; margin-bottom: 6px; }
+    #ui-bar h3 { font-size: 15px; color: #38bdf8; }
+    .panel-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .panel-header button { padding: 2px 8px; font-size: 11px; flex-shrink: 0; }
+    #ui-bar.collapsed { width: auto; }
+    #ui-bar.collapsed .panel-header { margin-bottom: 0; }
+    #ui-bar.collapsed #ui-body { display: none; }
     .section { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.12); }
     .file-row { margin-top: 6px; }
     .file-row label { display: block; color: #94a3b8; margin-bottom: 2px; }
@@ -50,7 +55,7 @@
     @keyframes pulse { from { opacity: 0.85; } to { opacity: 1; } }
 
     #calib-modal {
-      display: none; position: fixed; inset: 0; z-index: 30;
+      display: none; position: fixed; inset: 0; z-index: 1100;
       background: rgba(2, 6, 23, 0.82); backdrop-filter: blur(4px);
       align-items: center; justify-content: center; padding: 20px;
     }
@@ -67,15 +72,19 @@
     #calib-summary { margin: 8px 0; font-family: monospace; font-size: 12px; color: #fde047; }
 
     #pip-panel {
-      display: none; position: fixed; right: 16px; bottom: 16px; z-index: 25; width: 344px;
+      /* 首次打开时由 main.js 放到右侧工具栏左边；标题栏拖动移动，右下角拖动改变大小 */
+      display: none; flex-direction: column; position: fixed; left: 0; top: 0; z-index: 1002; /* 高于 lil-gui（1001），拖到工具栏上时不被盖住 */
+      width: 344px; height: 262px; min-width: 260px; min-height: 200px; resize: both; overflow: hidden;
       background: rgba(15, 23, 42, 0.92); color: #e2e8f0;
       border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 8px; padding: 10px;
       backdrop-filter: blur(8px); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55); font-size: 11px;
     }
-    .pip-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 6px; }
+    #pip-panel.open { display: flex; }
+    .pip-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 6px; cursor: move; user-select: none; touch-action: none; }
+    .pip-header button { cursor: pointer; }
     #pip-title { font-weight: 600; color: #38bdf8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #pip-canvas {
-      width: 100%; aspect-ratio: 16 / 9; background: #020617;
+      flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #020617;
       border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; display: block;
     }
     .pip-controls { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
@@ -88,7 +97,11 @@
   <div id="alarm-banner">电子围栏越界告警</div>
 
   <div id="ui-bar">
-    <h3>数字孪生 v3.0 视频融合实操台</h3>
+    <div class="panel-header">
+      <h3>数字孪生 v3.0 视频融合实操台</h3>
+      <button id="btn-toggle-ui" class="secondary">收起</button>
+    </div>
+    <div id="ui-body">
     <div style="color:#94a3b8">左键旋转 | 右键平移 | 滚轮缩放</div>
 
     <div class="section">
@@ -98,6 +111,7 @@
         <button id="btn-load-dirty">加载实景脏数据压测套组</button>
         <button id="btn-load-epfl">加载 EPFL Terrace 实景(4路)</button>
         <button id="btn-load-nvidia">加载 NVIDIA 仓库实景(6路)</button>
+        <button id="btn-load-nvidia-lab">加载 NVIDIA 实验室实景(6路)</button>
         <button id="btn-load-default" class="secondary">恢复内置默认场景</button>
       </div>
       <div class="file-row" style="margin-top:8px;">
@@ -183,6 +197,7 @@
         <button id="btn-clear-pts" class="secondary">清空</button>
       </div>
     </div>
+    </div>
 
     <div id="status-bar">正在初始化监控槽位...</div>
   </div>
@@ -209,7 +224,7 @@
   </div>
 
   <div id="pip-panel">
-    <div class="pip-header">
+    <div class="pip-header" title="拖动标题栏移动；拖动右下角改变大小">
       <span id="pip-title">原画对照: -</span>
       <div style="display:flex;gap:4px;">
         <button id="btn-pip-half" class="secondary" style="padding:2px 6px;font-size:11px;">50% 叠画</button>

@@ -16,6 +16,6 @@ public/demo-blender-dirty/
 .tmp_dirty_frames/
 public/demo-epfl-terrace/
 .tmp_epfl/
-public/demo-nvidia-w16/
-.tmp_nvidia_w16/
+public/demo-nvidia-*/
+.tmp_nvidia_*/
 .tmp_eval/

@@ -237,7 +237,7 @@ function selectActiveCamera(camId) {
     camSelectCtrl.updateDisplay();
   }
   loadSelectedCamToGui();
-  if (pipPanel?.style.display === 'block' && pipTitle) {
+  if (pipPanel?.classList.contains('open') && pipTitle) {
     pipTitle.textContent = `原画对照: ${item.name || item.id}`;
   }
 }
@@ -492,7 +492,8 @@ let preHalfOpacity = null;
 function openPipPanel(camId) {
   if (!pipPanel) return;
   const item = scheduler.getCameraById(camId);
-  pipPanel.style.display = 'block';
+  pipPanel.classList.add('open');
+  if (!pipUserPlaced) layoutPipPanel();
   if (pipTitle) pipTitle.textContent = `原画对照: ${item?.name || camId}`;
 }
 
@@ -521,7 +522,7 @@ document.getElementById('btn-fly-cam').onclick = () => {
     toFov: item.intrinsics.fovY || 45
   };
   openPipPanel(item.id);
-  updateStatusBar(`[${item.id}] 已切入监控第一视角验收（可搭配右下角原画 PIP 与 50% 叠画核对）`);
+  updateStatusBar(`[${item.id}] 已切入监控第一视角验收（可搭配右侧工具栏旁的原画 PIP 与 50% 叠画核对）`);
 };
 
 document.getElementById('btn-exit-fly').onclick = () => {
@@ -542,15 +543,15 @@ document.getElementById('btn-exit-fly').onclick = () => {
 
 document.getElementById('btn-toggle-pip').onclick = () => {
   if (!pipPanel) return;
-  if (pipPanel.style.display === 'block') {
-    pipPanel.style.display = 'none';
+  if (pipPanel.classList.contains('open')) {
+    pipPanel.classList.remove('open');
   } else {
     openPipPanel(streamCamSelect.value || tuneState.selectedId);
   }
 };
 
 document.getElementById('btn-pip-close').onclick = () => {
-  if (pipPanel) pipPanel.style.display = 'none';
+  pipPanel?.classList.remove('open');
 };
 
 document.getElementById('btn-pip-half').onclick = () => {
@@ -726,12 +727,15 @@ document.getElementById('btn-load-epfl').onclick = async () => {
   }
 };
 
-document.getElementById('btn-load-nvidia').onclick = async () => {
+/**
+ * NVIDIA PhysicalAI-SmartSpaces 预设（由 scripts/prepare_nvidia_warehouse.py 或 scripts/prepare_nvidia_scene.py 生成）：
+ * 统一隐藏视锥线框、降低掠射角阈值与深度偏移，使货架 / 桌面侧面贴图完整
+ */
+async function loadNvidiaPreset({ configUrl, target, eye, label, script }) {
   try {
-    const res = await fetch('/demo-nvidia-w16/park_cameras_w16.json');
+    const res = await fetch(configUrl);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     await applyCamerasConfig(await res.json());
-    // 6路仓库实景：默认隐藏视锥线框、优化掠射角与深度偏移使货架箱体侧面贴图完整
     state.showHelpers = false;
     helperGroup.visible = false;
     state.grazingThreshold = 0.04;
@@ -744,14 +748,32 @@ document.getElementById('btn-load-nvidia').onclick = async () => {
     projectorMgr.sharedUniforms.uOpacity.value = 0.96;
     f1.controllersRecursive().forEach((c) => c.updateDisplay());
 
-    controls.target.set(0.5, 0.8, 3.0);
-    mainCamera.position.set(-9.5, 9.5, 11.5);
+    controls.target.set(...target);
+    mainCamera.position.set(...eye);
     controls.update();
-    updateStatusBar('已加载 NVIDIA Warehouse_016 实景数据集 (6路池 / Top-4动态调度)');
+    updateStatusBar(`已加载 ${label}`);
   } catch (err) {
-    alert('加载 NVIDIA Warehouse_016 实景数据集失败，请先运行 scripts/prepare_nvidia_warehouse.py: ' + err.message);
+    alert(`加载 ${label} 失败，请先运行 ${script}: ${err.message}`);
   }
-};
+}
+
+document.getElementById('btn-load-nvidia').onclick = () =>
+  loadNvidiaPreset({
+    configUrl: '/demo-nvidia-w16/park_cameras_w16.json',
+    target: [0.5, 0.8, 3.0],
+    eye: [-9.5, 9.5, 11.5],
+    label: 'NVIDIA Warehouse_016 实景数据集 (6路池 / Top-4动态调度)',
+    script: 'scripts/prepare_nvidia_warehouse.py'
+  });
+
+document.getElementById('btn-load-nvidia-lab').onclick = () =>
+  loadNvidiaPreset({
+    configUrl: '/demo-nvidia-lab000/park_cameras_lab000.json',
+    target: [-0.6, 0.8, 0.2],
+    eye: [-8.5, 9.0, 8.5],
+    label: 'NVIDIA Lab_000 实验室数据集 (6路)',
+    script: 'scripts/prepare_nvidia_scene.py --scene val/Lab_000 --slug lab000 --cams Camera_0000,Camera_0001,Camera_0003,Camera_0006,Camera_0008,Camera_0009'
+  });
 
 document.getElementById('btn-load-default').onclick = async () => {
   restoreDefaultPracticeScene();
@@ -799,7 +821,88 @@ const state = {
   adaptiveBackground: true
 };
 
-const gui = new GUI({ title: '数字孪生 v3.0 实操控制台' });
+const GUI_TITLE = '数字孪生 v3.0 实操控制台';
+const gui = new GUI({ title: `${GUI_TITLE}（点击收起）` });
+gui.onOpenClose((changed) => {
+  if (changed === gui) gui.title(`${GUI_TITLE}（点击${gui._closed ? '展开' : '收起'}）`);
+});
+
+// 左侧面板展开 / 收起（状态栏始终保留）
+const uiBar = document.getElementById('ui-bar');
+const uiToggleBtn = document.getElementById('btn-toggle-ui');
+uiToggleBtn.onclick = () => {
+  const collapsed = uiBar.classList.toggle('collapsed');
+  uiToggleBtn.textContent = collapsed ? '展开' : '收起';
+};
+
+// 原画 PIP 浮窗：默认贴在右侧工具栏左边（工具栏层级更高，重叠会被盖住）；
+// 用户拖动或缩放过之后保持用户摆放的位置，只在窗口变化时限制在可视区域内
+let pipUserPlaced = false;
+
+function placePipPanel(left, top) {
+  const w = pipPanel.offsetWidth;
+  const h = pipPanel.offsetHeight;
+  pipPanel.style.left = `${Math.round(THREE.MathUtils.clamp(left, 0, Math.max(0, window.innerWidth - w)))}px`;
+  pipPanel.style.top = `${Math.round(THREE.MathUtils.clamp(top, 0, Math.max(0, window.innerHeight - h)))}px`;
+}
+
+function layoutPipPanel() {
+  if (!pipPanel?.classList.contains('open')) return;
+  if (pipUserPlaced) {
+    placePipPanel(pipPanel.offsetLeft, pipPanel.offsetTop);
+    return;
+  }
+  const guiLeft = gui.domElement.getBoundingClientRect().left;
+  placePipPanel(guiLeft - 12 - pipPanel.offsetWidth, window.innerHeight - 16 - pipPanel.offsetHeight);
+}
+new ResizeObserver(layoutPipPanel).observe(gui.domElement);
+window.addEventListener('resize', layoutPipPanel);
+
+pipPanel?.querySelector('.pip-header').addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.target.closest('button')) return;
+  const header = e.currentTarget;
+  const dx = e.clientX - pipPanel.offsetLeft;
+  const dy = e.clientY - pipPanel.offsetTop;
+  header.setPointerCapture(e.pointerId);
+  const onMove = (ev) => {
+    pipUserPlaced = true;
+    placePipPanel(ev.clientX - dx, ev.clientY - dy);
+  };
+  const onUp = () => {
+    header.removeEventListener('pointermove', onMove);
+    header.removeEventListener('pointerup', onUp);
+    header.removeEventListener('pointercancel', onUp);
+  };
+  header.addEventListener('pointermove', onMove);
+  header.addEventListener('pointerup', onUp);
+  header.addEventListener('pointercancel', onUp);
+});
+
+// 右下角拖动缩放（CSS resize）后视为用户摆放；首次打开的尺寸变化不算
+let pipLastSize = null;
+if (pipPanel) {
+  new ResizeObserver(() => {
+    if (!pipPanel.classList.contains('open')) return;
+    const size = `${pipPanel.offsetWidth}x${pipPanel.offsetHeight}`;
+    if (pipLastSize && pipLastSize !== size) pipUserPlaced = true;
+    pipLastSize = size;
+  }).observe(pipPanel);
+}
+
+/** 画布像素尺寸跟随显示尺寸与原画宽高比，放大后保持清晰、不拉伸 */
+function fitPipCanvas(src) {
+  const srcW = src.videoWidth || src.width;
+  const srcH = src.videoHeight || src.height;
+  if (!srcW || !srcH) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const scale = Math.min(pipCanvas.clientWidth / srcW, pipCanvas.clientHeight / srcH, 1920 / srcW) * dpr;
+  const w = Math.max(16, Math.round(srcW * scale));
+  const h = Math.max(9, Math.round(srcH * scale));
+  if (pipCanvas.width !== w || pipCanvas.height !== h) {
+    pipCanvas.width = w;
+    pipCanvas.height = h;
+  }
+}
 
 const f1 = gui.addFolder('练习 1：投影画质、PCF 与去拉伸');
 const fgModeCtrl = f1
@@ -1261,10 +1364,11 @@ function animate(now) {
     }
   }
 
-  if (pipPanel?.style.display === 'block' && pipCtx && frameCount % 4 === 0) {
+  if (pipPanel?.classList.contains('open') && pipCtx && frameCount % 4 === 0) {
     const camId = streamCamSelect.value || tuneState.selectedId;
     const src = streamMgr.getCaptureSource(camId);
     if (src) {
+      fitPipCanvas(src);
       pipCtx.drawImage(src, 0, 0, pipCanvas.width, pipCanvas.height);
     }
     const vid = streamMgr.getVideoElement(camId);
